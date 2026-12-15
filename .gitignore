@@ -1,0 +1,9 @@
+.zed/
+.vscode/
+
+compile_flags.txt
+
+build/
+dist/
+
+*.exe
