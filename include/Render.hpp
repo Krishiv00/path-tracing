@@ -29,12 +29,27 @@ public:
 
 class PathTracer : public Renderer {
 private:
+    void resizeBuffers(int width, int height);
+
     gl::SSBO m_TriangleBuffer{0};
     gl::SSBO m_SphereBuffer{1};
     gl::SSBO m_NodeBuffer{2};
     gl::SSBO m_MaterialBuffer{3};
 
+    gl::ComputeShader m_DenoiseShader;
+    gl::Shader m_PresentShader;
+
+    gl::SSBO m_SurfaceBuffer{4};
+    gl::SSBO m_LightingBuffers[2]{5, 6};
+
+    int m_Width = 0, m_Height = 0;
+    bool m_Denoise = true;
+
 public:
+    void ToggleDenoiser() {
+        m_Denoise = !m_Denoise;
+    }
+
     virtual bool LoadScene(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
 };

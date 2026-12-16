@@ -388,6 +388,13 @@ bool PathTracer::LoadScene(const Scene& scene) {
         "Resources/Shaders/path/base.frag"
     )) return false;
 
+    if (!m_PresentShader.LoadFromFile(
+        "Resources/Shaders/path/base.vert",
+        "Resources/Shaders/path/present.frag"
+    )) return false;
+
+    if (!m_DenoiseShader.LoadFromFile("Resources/Shaders/path/denoise.comp")) return false;
+
     m_Vertices = gl::VertexArray(gl::PrimitiveType::Triangles);
 
     std::vector<Triangle> triangles;
@@ -426,7 +433,37 @@ bool PathTracer::LoadScene(const Scene& scene) {
     return true;
 }
 
+void PathTracer::resizeBuffers(int width, int height) {
+    m_Width = width;
+    m_Height = height;
+
+    const std::size_t pixels = static_cast<std::size_t>(width) * height;
+
+    m_SurfaceBuffer.Allocate(pixels * 48); // sizeof(Surface) in the shaders
+
+    for (auto& buffer : m_LightingBuffers) {
+        buffer.Allocate(pixels * 16);
+    }
+}
+
 void PathTracer::Render(const gl::Camera3D camera) {
+    constexpr int DenoisePasses = 3;
+
+    GLint viewport[4];
+    glGetIntegerv(GL_VIEWPORT, viewport);
+
+    const int width = viewport[2], height = viewport[3];
+    if (width <= 0 || height <= 0) return; // minimized
+
+    if (width != m_Width || height != m_Height) resizeBuffers(width, height);
+
+    auto bindLighting = [this](int source) {
+        m_LightingBuffers[source].SetBinding(5);
+        m_LightingBuffers[1 - source].SetBinding(6);
+        m_LightingBuffers[0].Bind();
+        m_LightingBuffers[1].Bind();
+        };
+
     m_Shader.SetUniform<gl::Vector3f>("u_Camera.Position", camera.GetPosition());
     m_Shader.SetUniform<gl::Vector3f>("u_Camera.Forward", camera.GetForward());
     m_Shader.SetUniform<gl::Vector3f>("u_Camera.Right", camera.GetRight());
@@ -438,6 +475,39 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_SphereBuffer.Bind();
     m_NodeBuffer.Bind();
     m_MaterialBuffer.Bind();
+    m_SurfaceBuffer.Bind();
 
+    m_Shader.SetUniform<int>("u_Width", width);
+
+    int source = 0;
+    bindLighting(source);
+
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDepthMask(GL_FALSE);
     m_Vertices.DrawEmpty(3);
+    glDepthMask(GL_TRUE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    gl::Barrier(gl::BarrierType::Storage);
+
+    if (m_Denoise) {
+        m_DenoiseShader.SetUniform<int>("u_Size", width, height);
+
+        for (int pass = 0; pass < DenoisePasses; ++pass) {
+            bindLighting(source);
+
+            m_DenoiseShader.SetUniform<int>("u_Step", 1 << pass);
+            m_DenoiseShader.DispatchThreads(width, height);
+            gl::Barrier(gl::BarrierType::Storage);
+
+            source = 1 - source;
+        }
+    }
+
+    bindLighting(source);
+
+    m_PresentShader.SetUniform<int>("u_Width", width);
+    m_Vertices.DrawEmpty(3);
+
+    gl::Barrier(gl::BarrierType::Storage);
 }

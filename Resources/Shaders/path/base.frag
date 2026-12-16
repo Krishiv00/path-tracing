@@ -1,7 +1,5 @@
 #version 460 core
 
-out vec4 FragColor;
-
 in vec2 v_Screen;
 
 struct Ray {
@@ -59,6 +57,23 @@ layout(std430, binding = 3) readonly buffer MaterialBuffer {
     Material u_Materials[];
 };
 
+struct Surface {
+    vec3 Position;
+    float Distance;
+    vec3 Normal;
+    vec3 Albedo;
+};
+
+layout(std430, binding = 4) writeonly buffer SurfaceBuffer {
+    Surface u_Surfaces[];
+};
+
+layout(std430, binding = 5) writeonly buffer LightingBuffer {
+    vec4 u_Lighting[];
+};
+
+uniform int u_Width;
+
 Ray ShootRay(vec2 screen) {
     const float scale = tan(u_Camera.Fov * 0.5);
 
@@ -71,7 +86,7 @@ Ray ShootRay(vec2 screen) {
     return Ray(u_Camera.Position, direction, vec3(1.0));
 }
 
-const int NumRaysPerPixel = 1;
+const int NumRaysPerPixel = 10;
 const int NumBounces = 1;
 
 const float Pi = 3.14159265;
@@ -265,18 +280,20 @@ vec3 SkyColor(vec3 direction) {
     return mix(vec3(1.0), vec3(0.5, 0.7, 1.0), t);
 }
 
+void Scatter(inout Ray ray, HitInfo hit, inout uint seed) {
+    const vec3 direction = hit.Normal + RandomUnitVector(seed);
+
+    ray.Origin = hit.Point + hit.Normal * Epsilon;
+    ray.Direction = dot(direction, direction) > 1e-8 ? normalize(direction) : hit.Normal;
+}
+
 bool TraceRay(inout Ray ray, inout uint seed) {
     const HitInfo hit = Intersect(ray);
 
     if (!hit.Hit) return true;
 
     ray.Color *= hit.Mat.Color;
-
-    // diffuse bounce
-    const vec3 direction = hit.Normal + RandomUnitVector(seed);
-
-    ray.Origin = hit.Point + hit.Normal * Epsilon;
-    ray.Direction = dot(direction, direction) > 1e-8 ? normalize(direction) : hit.Normal;
+    Scatter(ray, hit, seed);
 
     return false;
 }
@@ -284,6 +301,15 @@ bool TraceRay(inout Ray ray, inout uint seed) {
 void main() {
     const Ray cameraRay = ShootRay(v_Screen);
     const uvec2 pixel = uvec2(gl_FragCoord.xy);
+    const uint index = pixel.y * uint(u_Width) + pixel.x;
+
+    const HitInfo primary = Intersect(cameraRay);
+
+    if (!primary.Hit) {
+        u_Surfaces[index] = Surface(vec3(0.0), -1.0, vec3(0.0), vec3(1.0));
+        u_Lighting[index] = vec4(SkyColor(cameraRay.Direction), 1.0);
+        return;
+    }
 
     vec3 total = vec3(0.0);
 
@@ -291,8 +317,9 @@ void main() {
         uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(i))));
 
         Ray ray = cameraRay;
+        Scatter(ray, primary, seed);
 
-        for (int bounce = 0; bounce <= NumBounces; ++bounce) {
+        for (int bounce = 1; bounce <= NumBounces; ++bounce) {
             // the last ray only adds light if it escapes, so any hit will do
             if (bounce == NumBounces) {
                 if (!Occluded(ray)) total += ray.Color * SkyColor(ray.Direction);
@@ -305,5 +332,6 @@ void main() {
         }
     }
 
-    FragColor = vec4(total / float(NumRaysPerPixel), 1.0);
+    u_Surfaces[index] = Surface(primary.Point, primary.Distance, primary.Normal, primary.Mat.Color);
+    u_Lighting[index] = vec4(total / float(NumRaysPerPixel), 1.0);
 }
