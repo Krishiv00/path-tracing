@@ -40,6 +40,7 @@ private:
     gl::SSBO m_SphereBuffer{1};
     gl::SSBO m_NodeBuffer{2};
     gl::SSBO m_MaterialBuffer{3};
+    gl::SSBO m_EmitterBuffer{9};
 
     gl::ComputeShader m_DenoiseShader;
     gl::Shader m_PresentShader;

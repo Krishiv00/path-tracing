@@ -451,6 +451,12 @@ void PathTracer::UpdateScene(const Scene& scene) {
         materials.push_back({tri.Mat.Color, tri.Mat.Emission, tri.Mat.Roughness});
     }
 
+    std::vector<std::uint32_t> emitters;
+
+    for (std::uint32_t i = 0; i < spheres.size(); ++i) {
+        if (spheres[i].Mat.Emission > 0.f) emitters.push_back(i);
+    }
+
     for (const auto& sphere : spheres) {
         gpuSpheres.push_back({sphere.Origin, sphere.Radius});
         materials.push_back({sphere.Mat.Color, sphere.Mat.Emission, sphere.Mat.Roughness});
@@ -460,6 +466,7 @@ void PathTracer::UpdateScene(const Scene& scene) {
     m_TriangleBuffer.Upload(gpuTriangles);
     m_SphereBuffer.Upload(gpuSpheres);
     m_MaterialBuffer.Upload(materials);
+    m_EmitterBuffer.Upload(emitters);
 
     m_StillClock.Restart(); // restart accumulation
 }
@@ -525,6 +532,7 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_SphereBuffer.Bind();
     m_NodeBuffer.Bind();
     m_MaterialBuffer.Bind();
+    m_EmitterBuffer.Bind();
     m_SurfaceBuffer.Bind();
     m_AccumulationBuffer.Bind();
 

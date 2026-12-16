@@ -79,6 +79,10 @@ layout(std430, binding = 7) buffer AccumulationBuffer {
     vec4 u_Accumulation[];
 };
 
+layout(std430, binding = 9) readonly buffer EmitterBuffer {
+    uint u_Emitters[];
+};
+
 uniform int u_Width;
 uniform int u_Frame;
 uniform int u_Bounces;
@@ -191,7 +195,7 @@ void IntersectLeaf(Ray ray, Node leaf, inout HitInfo hit) {
     }
 }
 
-void Traverse(Ray ray, inout HitInfo hit) {
+void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
     if (u_Nodes.length() == 0) return;
 
     const vec3 invDirection = 1.0 / mix(ray.Direction, vec3(1e-12), equal(ray.Direction, vec3(0.0)));
@@ -231,6 +235,7 @@ void Traverse(Ray ray, inout HitInfo hit) {
 
         else {
             IntersectLeaf(ray, node, hit);
+            if (anyHit && hit.Hit) return;
         }
 
         do {
@@ -247,7 +252,7 @@ HitInfo Intersect(Ray ray) {
     hit.Hit = false;
     hit.Distance = MaxDistance;
 
-    Traverse(ray, hit);
+    Traverse(ray, hit, false);
 
     if (hit.Hit) {
         hit.Point = ray.Origin + ray.Direction * hit.Distance;
@@ -275,28 +280,111 @@ vec3 SkyColor(vec3 direction) {
     return mix(vec3(1.0), vec3(0.5, 0.7, 1.0), t);
 }
 
-void Scatter(inout Ray ray, HitInfo hit, inout uint seed) {
-    const vec3 random = hit.Normal + RandomUnitVector(seed);
-    const vec3 diffuse = dot(random, random) > 1e-8 ? normalize(random) : hit.Normal;
-    const vec3 mirror = reflect(ray.Direction, hit.Normal);
-
-    ray.Origin = hit.Point + hit.Normal * Epsilon;
-    ray.Direction = normalize(mix(mirror, diffuse, hit.Mat.Roughness));
+float PowerHeuristic(float a, float b) {
+    return a * a / (a * a + b * b);
 }
 
-bool TraceRay(inout Ray ray, inout vec3 light, inout uint seed) {
-    const HitInfo hit = Intersect(ray);
+float ConeSize(vec3 point, Sphere sphere) {
+    const vec3 toCenter = sphere.Origin - point;
+    const float sin2 = sphere.Radius * sphere.Radius / dot(toCenter, toCenter);
+    if (sin2 >= 1.0) return 0.0;
 
-    if (!hit.Hit) {
-        light += ray.Color * SkyColor(ray.Direction);
-        return true;
+    return sin2 / (1.0 + sqrt(1.0 - sin2));
+}
+
+float LightPdf(vec3 point, Sphere sphere) {
+    const float cone = ConeSize(point, sphere);
+    return cone > 0.0 ? 1.0 / (float(u_Emitters.length()) * 2.0 * Pi * cone) : 0.0;
+}
+
+vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
+    const uint count = uint(u_Emitters.length());
+    if (count == 0u) return vec3(0.0);
+
+    const uint index = u_Emitters[min(uint(RandomFloat(seed) * float(count)), count - 1u)];
+    const Sphere sphere = u_Spheres[index];
+
+    const float cone = ConeSize(origin, sphere);
+    if (cone <= 0.0) return vec3(0.0);
+
+    const float cosTheta = 1.0 - RandomFloat(seed) * cone;
+    const float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    const float phi = 2.0 * Pi * RandomFloat(seed);
+
+    const vec3 w = normalize(sphere.Origin - origin);
+    const vec3 u = normalize(cross(abs(w.x) > 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), w));
+    const vec3 v = cross(w, u);
+
+    const Ray shadow = Ray(origin, (u * cos(phi) + v * sin(phi)) * sinTheta + w * cosTheta, vec3(1.0));
+
+    const float cosine = dot(normal, shadow.Direction);
+    if (cosine <= 0.0) return vec3(0.0);
+
+    const float distance = IntersectSphere(shadow, sphere);
+    if (distance <= Epsilon) return vec3(0.0);
+
+    HitInfo blocker;
+    blocker.Hit = false;
+    blocker.Distance = distance - Epsilon;
+    Traverse(shadow, blocker, true);
+    if (blocker.Hit) return vec3(0.0);
+
+    const float lightPdf = LightPdf(origin, sphere);
+    const float bsdfPdf = cosine / Pi;
+
+    const Material material = u_Materials[uint(u_Triangles.length()) + index];
+    const vec3 emitted = material.Color * material.Emission;
+
+    return emitted * (cosine / Pi) * PowerHeuristic(lightPdf, bsdfPdf) / lightPdf;
+}
+
+vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
+    vec3 light = vec3(hit.Mat.Emission);
+    vec3 throughput = vec3(1.0);
+
+    for (int bounce = 0; bounce < u_Bounces; ++bounce) {
+        const bool diffuse = hit.Mat.Roughness >= 1.0 || RandomFloat(seed) < hit.Mat.Roughness;
+        const vec3 origin = hit.Point + hit.Normal * Epsilon;
+
+        vec3 direction;
+        float bsdfPdf = 0.0;
+
+        if (diffuse) {
+            light += throughput * SampleLight(origin, hit.Normal, seed);
+
+            const vec3 random = hit.Normal + RandomUnitVector(seed);
+            direction = dot(random, random) > 1e-8 ? normalize(random) : hit.Normal;
+            bsdfPdf = max(dot(hit.Normal, direction), 0.0) / Pi;
+        }
+
+        else {
+            direction = reflect(ray.Direction, hit.Normal);
+        }
+
+        ray.Origin = origin;
+        ray.Direction = direction;
+        hit = Intersect(ray);
+
+        if (!hit.Hit) {
+            light += throughput * SkyColor(ray.Direction);
+            break;
+        }
+
+        throughput *= hit.Mat.Color;
+
+        if (hit.Mat.Emission > 0.0) {
+            float weight = 1.0;
+
+            if (bsdfPdf > 0.0 && hit.IsSphere && u_Emitters.length() > 0) {
+                const float lightPdf = LightPdf(origin, u_Spheres[hit.Index]);
+                weight = PowerHeuristic(bsdfPdf, lightPdf);
+            }
+
+            light += throughput * hit.Mat.Emission * weight;
+        }
     }
 
-    ray.Color *= hit.Mat.Color;
-    light += ray.Color * hit.Mat.Emission;
-    Scatter(ray, hit, seed);
-
-    return false;
+    return light;
 }
 
 void main() {
@@ -313,14 +401,7 @@ void main() {
     }
 
     uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
-    vec3 light = vec3(primary.Mat.Emission);
-
-    Ray ray = cameraRay;
-    Scatter(ray, primary, seed);
-
-    for (int bounce = 0; bounce < u_Bounces; ++bounce) {
-        if (TraceRay(ray, light, seed)) break;
-    }
+    vec3 light = TracePath(cameraRay, primary, seed);
 
     if (u_Frame > 0) light = mix(u_Accumulation[index].rgb, light, 1.0 / float(u_Frame + 1));
     u_Accumulation[index] = vec4(light, 1.0);
