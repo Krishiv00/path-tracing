@@ -26,3 +26,13 @@ public:
     virtual bool LoadScene(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
 };
+
+class PathTracer : public Renderer {
+private:
+    gl::SSBO m_TriangleBuffer{0};
+    gl::SSBO m_SphereBuffer{1};
+
+public:
+    virtual bool LoadScene(const Scene& scene) override;
+    virtual void Render(const gl::Camera3D camera) override;
+};

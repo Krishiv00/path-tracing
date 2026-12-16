@@ -98,9 +98,77 @@ void Rasterizer::Render(const gl::Camera3D camera) {
     m_Sky.DrawEmpty(3);
     glDepthMask(GL_TRUE);
 
-    m_Shader.SetUniform("u_Camera", camera);
-    m_Vertices.Draw();
+    if (m_Vertices.GetVertexCount() > 0) {
+        m_Shader.SetUniform("u_Camera", camera);
+        m_Vertices.Draw();
+    }
 
-    m_SphereShader.SetUniform("u_Camera", camera);
-    m_Spheres.DrawInstanced();
+    if (m_Spheres.GetInstanceCount() > 0) {
+        m_SphereShader.SetUniform("u_Camera", camera);
+        m_Spheres.DrawInstanced();
+    }
+}
+
+#pragma region Path Tracing
+
+bool PathTracer::LoadScene(const Scene& scene) {
+    struct GpuMaterial {
+        gl::Vector3f Color; float _pad0;
+    };
+
+    struct GpuTriangle {
+        gl::Vector3f A; float _pad0;
+        gl::Vector3f B; float _pad1;
+        gl::Vector3f C; float _pad2;
+        GpuMaterial Mat;
+    };
+
+    struct GpuSphere {
+        gl::Vector3f Origin; float Radius;
+        GpuMaterial Mat;
+    };
+
+    static_assert(sizeof(GpuTriangle) == 64);
+    static_assert(sizeof(GpuSphere) == 32);
+
+    if (!m_Shader.LoadFromFile(
+        "Resources/Shaders/path/base.vert",
+        "Resources/Shaders/path/base.frag"
+    )) return false;
+
+    m_Vertices = gl::VertexArray(gl::PrimitiveType::Triangles);
+
+    std::vector<GpuTriangle> triangles;
+
+    for (const auto& model : scene.Models) {
+        for (const auto& tri : model.Triangles) {
+            triangles.push_back({tri.A, 0.f, tri.B, 0.f, tri.C, 0.f, {tri.Mat.Color, 0.f}});
+        }
+    }
+
+    std::vector<GpuSphere> spheres;
+    spheres.reserve(scene.Spheres.size());
+
+    for (const auto& sphere : scene.Spheres) {
+        spheres.push_back({sphere.Origin, sphere.Radius, {sphere.Mat.Color, 0.f}});
+    }
+
+    m_TriangleBuffer.Upload(triangles);
+    m_SphereBuffer.Upload(spheres);
+
+    return true;
+}
+
+void PathTracer::Render(const gl::Camera3D camera) {
+    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Position", camera.GetPosition());
+    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Forward", camera.GetForward());
+    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Right", camera.GetRight());
+    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Up", camera.GetUp());
+    m_Shader.SetUniform<float>("u_Camera.Aspect", camera.GetAspect());
+    m_Shader.SetUniform<float>("u_Camera.Fov", camera.GetFov());
+
+    m_TriangleBuffer.Bind();
+    m_SphereBuffer.Bind();
+
+    m_Vertices.DrawEmpty(3);
 }

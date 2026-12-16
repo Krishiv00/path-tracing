@@ -92,6 +92,16 @@ void Application::HandleEvents() {
                     m_Renderer->LoadScene(m_Scene);
                 }
             }
+
+            else if (
+                key->Scancode == gl::Keyboard::Scancode::Num2 &&
+                key->ModControl
+            ) {
+                if (!dynamic_cast<PathTracer*>(m_Renderer.get())) {
+                    m_Renderer = std::make_unique<PathTracer>();
+                    m_Renderer->LoadScene(m_Scene);
+                }
+            }
         }
 
         else if (const auto* moved = event->GetIf<gl::Event::MouseMoved>()) {
