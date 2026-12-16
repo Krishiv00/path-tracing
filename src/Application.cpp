@@ -3,10 +3,6 @@
 
 #include "Application.hpp"
 
-static float Dot(gl::Vector3f a, gl::Vector3f b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
 Application::Application() {
     m_Window.Create(
         1280, 720, "Path Tracing", gl::Mode::Mode3D,
@@ -26,8 +22,10 @@ Application::Application() {
             m.Triangles.push_back({a, c, d, material});
             };
 
-        Model& floor = m_Scene.Models.emplace_back();
-        quad(floor, {0, -1, -6}, {0, -1, 6}, {12, -1, 6}, {12, -1, -6}, {{0.7f, 0.7f, 0.68f}});
+        {
+            Model& floor = m_Scene.Models.emplace_back();
+            quad(floor, {0, -1, -6}, {0, -1, 6}, {12, -1, 6}, {12, -1, -6}, {{0.7f, 0.7f, 0.68f}});
+        }
 
         {
             Model& cube = m_Scene.Models.emplace_back();
@@ -40,6 +38,7 @@ Application::Application() {
             quad(cube, {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {color});
             quad(cube, {x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {color});
             quad(cube, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, {color});
+            quad(cube, {x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, {color});
         }
 
         m_Scene.Spheres = {
@@ -71,7 +70,7 @@ void Application::HandleEvents() {
             else if (key->Scancode == gl::Keyboard::Scancode::E) {
                 if (!m_Window.IsMouseCaptured()) {
                     m_Gizmo.Cycle(m_Scene);
-                    focusSelection();
+                    if (key->ModControl) focusSelection();
                 }
             }
 
@@ -164,7 +163,7 @@ void Application::HandleEvents() {
                     const int previous = m_Gizmo.Selected();
                     m_Gizmo.Press(m_Scene, m_Camera, gl::Vector2f(static_cast<float>(size.x), static_cast<float>(size.y)), m_Mouse);
 
-                    if (m_Gizmo.Selected() != previous) focusSelection();
+                    if (gl::Keyboard::IsKeyPressed(gl::Keyboard::Scancode::LControl) && m_Gizmo.Selected() != previous) focusSelection();
                 }
 
                 else if (pressed->Button == gl::Mouse::Button::Right) {
@@ -209,7 +208,7 @@ void Application::focusSelection() {
 gl::Vector3f Application::cameraPivot() {
     gl::Vector3f center;
 
-    if (m_Gizmo.Center(m_Scene, center) && Dot(center - m_Camera.GetPosition(), m_Camera.GetForward()) > 0.f) {
+    if (m_Gizmo.Center(m_Scene, center) && (center - m_Camera.GetPosition()).Dot(m_Camera.GetForward()) > 0.f) {
         m_FocusDistance = std::sqrt((center - m_Camera.GetPosition()).LengthSquared());
         m_MinZoomDistance = m_Gizmo.HalfThickness(m_Scene) + 0.3f;
         return center;
@@ -231,9 +230,9 @@ void Application::updateEditorCamera(float deltaTime) {
         if (std::hypot(m_PendingYaw, m_PendingPitch) < 5e-4f) k = 1.f;
 
         const gl::Vector3f offset = m_Camera.GetPosition() - m_OrbitPivot;
-        const float r = Dot(offset, m_Camera.GetRight());
-        const float u = Dot(offset, m_Camera.GetUp());
-        const float f = Dot(offset, m_Camera.GetForward());
+        const float r = offset.Dot(m_Camera.GetRight());
+        const float u = offset.Dot(m_Camera.GetUp());
+        const float f = offset.Dot(m_Camera.GetForward());
 
         m_Camera.Rotate(gl::Vector2f(m_PendingYaw * k, m_PendingPitch * k));
         m_Camera.SetPosition(m_OrbitPivot + m_Camera.GetRight() * r + m_Camera.GetUp() * u + m_Camera.GetForward() * f);

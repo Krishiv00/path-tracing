@@ -41,6 +41,7 @@ static void BuildUnitSphere(gl::VertexArray& mesh) {
 struct GpuLight {
     gl::Vector3f Position; float Size;
     gl::Vector3f Color; float _pad0;
+    gl::Vector3f Direction; float _pad1;
 };
 
 static_assert(sizeof(GpuLight) % 16 == 0);
@@ -75,18 +76,49 @@ void Rasterizer::UpdateScene(const Scene& scene) {
     m_Vertices.PushLayout<float>(3); // a_Normal
     m_Vertices.PushLayout<float>(3); // a_Color
 
+    std::vector<GpuLight> lights;
+
     for (const auto& model : scene.Models) {
+        gl::Vector3f center, color, direction;
+        float area = 0.f;
+
         for (const auto& tri : model.Triangles) {
             const gl::Vector3f edge1 = tri.B - tri.A;
             const gl::Vector3f edge2 = tri.C - tri.A;
-            const gl::Vector3f normal = edge1.Cross(edge2).Normalize();
+            const gl::Vector3f cross = edge1.Cross(edge2);
+            const gl::Vector3f normal = cross.Normalize();
+
+            const bool isLight = tri.Mat.Emission > 0.f;
+            const gl::Vector3f surface = isLight ? tri.Mat.Color * tri.Mat.Emission : tri.Mat.Color;
 
             m_Vertices.Append(
-                tri.A, normal, tri.Mat.Color,
-                tri.B, normal, tri.Mat.Color,
-                tri.C, normal, tri.Mat.Color
+                tri.A, normal, surface,
+                tri.B, normal, surface,
+                tri.C, normal, surface
             );
+
+            if (!isLight) continue;
+
+            const float triArea = 0.5f * std::sqrt(cross.LengthSquared());
+
+            center += (tri.A + tri.B + tri.C) * (triArea / 3.f);
+            color += surface * triArea;
+            direction += cross * 0.5f;
+            area += triArea;
         }
+
+        if (area <= 0.f) continue;
+
+        constexpr float Pi = 3.14159265f;
+        constexpr float TriangleLightBoost = 3.f;
+        const float facing = std::sqrt(direction.LengthSquared());
+        const bool flat = facing > 0.9f * area;
+
+        lights.push_back({
+            center * (1.f / area), TriangleLightBoost * area / (flat ? Pi : 4.f * Pi),
+            color * (1.f / area), 0.f,
+            flat ? direction * (1.f / facing) : gl::Vector3f(), 0.f
+        });
     }
 
     // spheres
@@ -101,16 +133,18 @@ void Rasterizer::UpdateScene(const Scene& scene) {
 
     BuildUnitSphere(m_Spheres);
 
-    std::vector<GpuLight> lights;
-
     for (const auto& sphere : scene.Spheres) {
         const bool isLight = sphere.Mat.Emission > 0.f;
         const gl::Vector3f color = isLight ? sphere.Mat.Color * sphere.Mat.Emission : sphere.Mat.Color;
 
         m_Spheres.AppendInstance(sphere.Origin, sphere.Radius, color);
 
-        if (isLight) lights.push_back({sphere.Origin, sphere.Radius * sphere.Radius, color, 0.f});
+        if (isLight) lights.push_back({sphere.Origin, sphere.Radius * sphere.Radius, color, 0.f, gl::Vector3f(), 0.f});
     }
+
+    m_LightCount = static_cast<int>(lights.size());
+
+    if (lights.empty()) lights.push_back({});
 
     m_LightBuffer.Upload(lights);
 }
@@ -127,11 +161,13 @@ void Rasterizer::Render(const gl::Camera3D camera) {
 
     if (m_Vertices.GetVertexCount() > 0) {
         m_Shader.SetUniform("u_Camera", camera);
+        m_Shader.SetUniform<int>("u_LightCount", m_LightCount);
         m_Vertices.Draw();
     }
 
     if (m_Spheres.GetInstanceCount() > 0) {
         m_SphereShader.SetUniform("u_Camera", camera);
+        m_SphereShader.SetUniform<int>("u_LightCount", m_LightCount);
         m_Spheres.DrawInstanced();
     }
 }
@@ -140,7 +176,7 @@ void Rasterizer::Render(const gl::Camera3D camera) {
 
 struct GpuMaterial {
     gl::Vector3f Color; float Emission;
-    float Roughness; float _pad0[3];
+    float Roughness; float LightChance; float _pad0[2];
 };
 
 struct GpuTriangle {
@@ -151,6 +187,11 @@ struct GpuTriangle {
 
 struct GpuSphere {
     gl::Vector3f Origin; float Radius;
+};
+
+struct GpuEmitter {
+    std::uint32_t Index;
+    float Cdf;
 };
 
 struct GpuNode {
@@ -451,15 +492,41 @@ void PathTracer::UpdateScene(const Scene& scene) {
         materials.push_back({tri.Mat.Color, tri.Mat.Emission, tri.Mat.Roughness});
     }
 
-    std::vector<std::uint32_t> emitters;
-
-    for (std::uint32_t i = 0; i < spheres.size(); ++i) {
-        if (spheres[i].Mat.Emission > 0.f) emitters.push_back(i);
-    }
-
     for (const auto& sphere : spheres) {
         gpuSpheres.push_back({sphere.Origin, sphere.Radius});
         materials.push_back({sphere.Mat.Color, sphere.Mat.Emission, sphere.Mat.Roughness});
+    }
+
+    // lights are picked in proportion to the power they give off
+    std::vector<GpuEmitter> emitters;
+    float totalPower = 0.f;
+
+    auto addEmitter = [&](std::uint32_t material, std::uint32_t index, float area) {
+        const GpuMaterial& mat = materials[material];
+        const float luminance = 0.2126f * mat.Color.x + 0.7152f * mat.Color.y + 0.0722f * mat.Color.z;
+        const float power = mat.Emission * luminance * area;
+        if (power <= 0.f) return;
+
+        materials[material].LightChance = power;
+        totalPower += power;
+        emitters.push_back({index, totalPower});
+        };
+
+    const std::uint32_t triangleCount = static_cast<std::uint32_t>(triangles.size());
+
+    for (std::uint32_t i = 0; i < triangleCount; ++i) {
+        const float area = 0.5f * std::sqrt(gpuTriangles[i].Edge1.Cross(gpuTriangles[i].Edge2).LengthSquared());
+        addEmitter(i, i, 2.f * area);
+    }
+
+    for (std::uint32_t i = 0; i < spheres.size(); ++i) {
+        constexpr float Pi = 3.14159265f;
+        addEmitter(triangleCount + i, i | SphereFlag, 4.f * Pi * spheres[i].Radius * spheres[i].Radius);
+    }
+
+    for (GpuEmitter& emitter : emitters) emitter.Cdf /= totalPower;
+    for (GpuMaterial& material : materials) {
+        if (material.LightChance > 0.f) material.LightChance /= totalPower;
     }
 
     m_NodeBuffer.Upload(nodes);
@@ -490,7 +557,7 @@ void PathTracer::resizeBuffers(int width, int height) {
 void PathTracer::Render(const gl::Camera3D camera) {
     constexpr int DenoisePasses = 3;
     constexpr int StillBounces = 4, MovingBounces = 2;
-    constexpr float SettleTime = 0.1f;
+    constexpr float SettleTime = 0.5f;
 
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);

@@ -23,6 +23,7 @@ struct Material {
     vec3 Color;
     float Emission;
     float Roughness;
+    float LightChance;
 };
 
 struct Triangle {
@@ -79,8 +80,13 @@ layout(std430, binding = 7) buffer AccumulationBuffer {
     vec4 u_Accumulation[];
 };
 
+struct Emitter {
+    uint Index;
+    float Cdf;
+};
+
 layout(std430, binding = 9) readonly buffer EmitterBuffer {
-    uint u_Emitters[];
+    Emitter u_Emitters[];
 };
 
 uniform int u_Width;
@@ -292,36 +298,73 @@ float ConeSize(vec3 point, Sphere sphere) {
     return sin2 / (1.0 + sqrt(1.0 - sin2));
 }
 
-float LightPdf(vec3 point, Sphere sphere) {
+float SphereLightPdf(vec3 point, Sphere sphere, float chance) {
     const float cone = ConeSize(point, sphere);
-    return cone > 0.0 ? 1.0 / (float(u_Emitters.length()) * 2.0 * Pi * cone) : 0.0;
+    return cone > 0.0 ? chance / (2.0 * Pi * cone) : 0.0;
+}
+
+float TriangleLightPdf(Triangle tri, vec3 direction, float distance, float chance) {
+    const vec3 normal = cross(tri.Edge1, tri.Edge2);
+    const float projected = 0.5 * abs(dot(normal, direction));
+    return chance * distance * distance / max(projected, 1e-8);
 }
 
 vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
-    const uint count = uint(u_Emitters.length());
-    if (count == 0u) return vec3(0.0);
+    const int count = u_Emitters.length();
+    if (count == 0) return vec3(0.0);
 
-    const uint index = u_Emitters[min(uint(RandomFloat(seed) * float(count)), count - 1u)];
-    const Sphere sphere = u_Spheres[index];
+    // binary search the cumulative power
+    const float pick = RandomFloat(seed);
+    int low = 0, high = count - 1;
 
-    const float cone = ConeSize(origin, sphere);
-    if (cone <= 0.0) return vec3(0.0);
+    while (low < high) {
+        const int middle = (low + high) / 2;
+        if (u_Emitters[middle].Cdf < pick) low = middle + 1;
+        else high = middle;
+    }
 
-    const float cosTheta = 1.0 - RandomFloat(seed) * cone;
-    const float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-    const float phi = 2.0 * Pi * RandomFloat(seed);
+    const bool isSphere = (u_Emitters[low].Index & SphereFlag) != 0u;
+    const uint index = u_Emitters[low].Index & ~SphereFlag;
+    const Material material = u_Materials[isSphere ? uint(u_Triangles.length()) + index : index];
 
-    const vec3 w = normalize(sphere.Origin - origin);
-    const vec3 u = normalize(cross(abs(w.x) > 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), w));
-    const vec3 v = cross(w, u);
+    Ray shadow = Ray(origin, vec3(0.0), vec3(1.0));
+    float distance, lightPdf;
 
-    const Ray shadow = Ray(origin, (u * cos(phi) + v * sin(phi)) * sinTheta + w * cosTheta, vec3(1.0));
+    if (isSphere) {
+        const Sphere sphere = u_Spheres[index];
+
+        const float cone = ConeSize(origin, sphere);
+        if (cone <= 0.0) return vec3(0.0);
+
+        const float cosTheta = 1.0 - RandomFloat(seed) * cone;
+        const float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+        const float phi = 2.0 * Pi * RandomFloat(seed);
+
+        const vec3 w = normalize(sphere.Origin - origin);
+        const vec3 u = normalize(cross(abs(w.x) > 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), w));
+        const vec3 v = cross(w, u);
+
+        shadow.Direction = (u * cos(phi) + v * sin(phi)) * sinTheta + w * cosTheta;
+        distance = IntersectSphere(shadow, sphere);
+        lightPdf = SphereLightPdf(origin, sphere, material.LightChance);
+    }
+
+    else {
+        const Triangle tri = u_Triangles[index];
+
+        const float root = sqrt(RandomFloat(seed));
+        const float v = RandomFloat(seed) * root;
+        const vec3 offset = tri.A + tri.Edge1 * (1.0 - root) + tri.Edge2 * v - origin;
+
+        distance = length(offset);
+        if (distance <= Epsilon) return vec3(0.0);
+
+        shadow.Direction = offset / distance;
+        lightPdf = TriangleLightPdf(tri, shadow.Direction, distance, material.LightChance);
+    }
 
     const float cosine = dot(normal, shadow.Direction);
-    if (cosine <= 0.0) return vec3(0.0);
-
-    const float distance = IntersectSphere(shadow, sphere);
-    if (distance <= Epsilon) return vec3(0.0);
+    if (cosine <= 0.0 || distance <= Epsilon || lightPdf <= 0.0) return vec3(0.0);
 
     HitInfo blocker;
     blocker.Hit = false;
@@ -329,10 +372,7 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
     Traverse(shadow, blocker, true);
     if (blocker.Hit) return vec3(0.0);
 
-    const float lightPdf = LightPdf(origin, sphere);
     const float bsdfPdf = cosine / Pi;
-
-    const Material material = u_Materials[uint(u_Triangles.length()) + index];
     const vec3 emitted = material.Color * material.Emission;
 
     return emitted * (cosine / Pi) * PowerHeuristic(lightPdf, bsdfPdf) / lightPdf;
@@ -375,8 +415,10 @@ vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
         if (hit.Mat.Emission > 0.0) {
             float weight = 1.0;
 
-            if (bsdfPdf > 0.0 && hit.IsSphere && u_Emitters.length() > 0) {
-                const float lightPdf = LightPdf(origin, u_Spheres[hit.Index]);
+            if (bsdfPdf > 0.0 && hit.Mat.LightChance > 0.0) {
+                const float lightPdf = hit.IsSphere
+                    ? SphereLightPdf(origin, u_Spheres[hit.Index], hit.Mat.LightChance)
+                    : TriangleLightPdf(u_Triangles[hit.Index], direction, hit.Distance, hit.Mat.LightChance);
                 weight = PowerHeuristic(bsdfPdf, lightPdf);
             }
 

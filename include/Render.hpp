@@ -25,6 +25,7 @@ private:
     gl::VertexArray m_Sky;
 
     gl::SSBO m_LightBuffer{8};
+    int m_LightCount = 0;
 
 public:
     virtual bool LoadScene(const Scene& scene) override;
