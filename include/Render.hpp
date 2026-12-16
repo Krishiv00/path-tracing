@@ -31,6 +31,8 @@ class PathTracer : public Renderer {
 private:
     gl::SSBO m_TriangleBuffer{0};
     gl::SSBO m_SphereBuffer{1};
+    gl::SSBO m_NodeBuffer{2};
+    gl::SSBO m_MaterialBuffer{3};
 
 public:
     virtual bool LoadScene(const Scene& scene) override;

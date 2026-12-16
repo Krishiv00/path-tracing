@@ -83,6 +83,10 @@ void Application::HandleEvents() {
                 m_Window.ToggleFullscreen();
             }
 
+            else if (key->Scancode == gl::Keyboard::Scancode::Tab) {
+                m_Window.SetMouseCaptured(!m_Window.IsMouseCaptured());
+            }
+
             else if (
                 key->Scancode == gl::Keyboard::Scancode::Num1 &&
                 key->ModControl

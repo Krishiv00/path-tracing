@@ -27,15 +27,20 @@ struct Material {
 
 struct Triangle {
     vec3 A;
-    vec3 B;
-    vec3 C;
-    Material Mat;
+    vec3 Edge1;
+    vec3 Edge2;
 };
 
 struct Sphere {
     vec3 Origin;
     float Radius;
-    Material Mat;
+};
+
+struct Node {
+    vec3 Min;
+    uint First;
+    vec3 Max;
+    uint Count;
 };
 
 layout(std430, binding = 0) readonly buffer TriangleBuffer {
@@ -44,6 +49,14 @@ layout(std430, binding = 0) readonly buffer TriangleBuffer {
 
 layout(std430, binding = 1) readonly buffer SphereBuffer {
     Sphere u_Spheres[];
+};
+
+layout(std430, binding = 2) readonly buffer NodeBuffer {
+    Node u_Nodes[];
+};
+
+layout(std430, binding = 3) readonly buffer MaterialBuffer {
+    Material u_Materials[];
 };
 
 Ray ShootRay(vec2 screen) {
@@ -90,14 +103,13 @@ struct HitInfo {
     vec3 Point;
     vec3 Normal;
     Material Mat;
+    uint Index;
+    bool IsSphere;
 };
 
 float IntersectTriangle(Ray ray, Triangle tri) {
-    const vec3 edge1 = tri.B - tri.A;
-    const vec3 edge2 = tri.C - tri.A;
-
-    const vec3 p = cross(ray.Direction, edge2);
-    const float det = dot(edge1, p);
+    const vec3 p = cross(ray.Direction, tri.Edge2);
+    const float det = dot(tri.Edge1, p);
     if (abs(det) < 1e-8) return -1.0;
 
     const float invDet = 1.0 / det;
@@ -105,11 +117,11 @@ float IntersectTriangle(Ray ray, Triangle tri) {
     const float u = dot(s, p) * invDet;
     if (u < 0.0 || u > 1.0) return -1.0;
 
-    const vec3 q = cross(s, edge1);
+    const vec3 q = cross(s, tri.Edge1);
     const float v = dot(ray.Direction, q) * invDet;
     if (v < 0.0 || u + v > 1.0) return -1.0;
 
-    return dot(edge2, q) * invDet;
+    return dot(tri.Edge2, q) * invDet;
 }
 
 float IntersectSphere(Ray ray, Sphere sphere) {
@@ -126,41 +138,126 @@ float IntersectSphere(Ray ray, Sphere sphere) {
     return near > Epsilon ? near : -b + root;
 }
 
+const uint SphereFlag = 0x80000000u;
+const int StackSize = 64;
+
+float IntersectBox(vec3 origin, vec3 invDirection, uint node, float closest) {
+    const vec3 t0 = (u_Nodes[node].Min - origin) * invDirection;
+    const vec3 t1 = (u_Nodes[node].Max - origin) * invDirection;
+
+    const vec3 tMin = min(t0, t1);
+    const vec3 tMax = max(t0, t1);
+
+    const float near = max(max(tMin.x, tMin.y), max(tMin.z, 0.0));
+    const float far = min(min(tMax.x, tMax.y), tMax.z);
+
+    return near <= far && near < closest ? near : MaxDistance;
+}
+
+void IntersectLeaf(Ray ray, Node leaf, inout HitInfo hit) {
+    const bool isSphere = (leaf.Count & SphereFlag) != 0u;
+    const uint end = leaf.First + (leaf.Count & ~SphereFlag);
+
+    for (uint i = leaf.First; i < end; ++i) {
+        const float t = isSphere ? IntersectSphere(ray, u_Spheres[i]) : IntersectTriangle(ray, u_Triangles[i]);
+
+        if (t > Epsilon && t < hit.Distance) {
+            hit.Hit = true;
+            hit.Distance = t;
+            hit.Index = i;
+            hit.IsSphere = isSphere;
+        }
+    }
+}
+
+void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
+    if (u_Nodes.length() == 0) return;
+
+    const vec3 invDirection = 1.0 / mix(ray.Direction, vec3(1e-12), equal(ray.Direction, vec3(0.0)));
+
+    if (IntersectBox(ray.Origin, invDirection, 0u, hit.Distance) == MaxDistance) return;
+
+    uint stack[StackSize];
+    float entry[StackSize];
+    int size = 0;
+    uint index = 0u;
+
+    while (true) {
+        const Node node = u_Nodes[index];
+
+        if (node.Count == 0u) {
+            uint near = node.First;
+            uint far = node.First + 1u;
+            float nearDistance = IntersectBox(ray.Origin, invDirection, near, hit.Distance);
+            float farDistance = IntersectBox(ray.Origin, invDirection, far, hit.Distance);
+
+            if (farDistance < nearDistance) {
+                const uint tempIndex = near; near = far; far = tempIndex;
+                const float tempDistance = nearDistance; nearDistance = farDistance; farDistance = tempDistance;
+            }
+
+            if (nearDistance < MaxDistance) {
+                if (farDistance < MaxDistance) {
+                    stack[size] = far;
+                    entry[size] = farDistance;
+                    ++size;
+                }
+
+                index = near;
+                continue;
+            }
+        }
+
+        else {
+            IntersectLeaf(ray, node, hit);
+            if (anyHit && hit.Hit) return;
+        }
+
+        do {
+            if (size == 0) return;
+            --size;
+        } while (entry[size] >= hit.Distance);
+
+        index = stack[size];
+    }
+}
+
 HitInfo Intersect(Ray ray) {
     HitInfo hit;
     hit.Hit = false;
     hit.Distance = MaxDistance;
 
-    for (int i = 0; i < u_Triangles.length(); ++i) {
-        const Triangle tri = u_Triangles[i];
-        const float t = IntersectTriangle(ray, tri);
-
-        if (t > Epsilon && t < hit.Distance) {
-            hit.Hit = true;
-            hit.Distance = t;
-            hit.Normal = normalize(cross(tri.B - tri.A, tri.C - tri.A));
-            hit.Mat = tri.Mat;
-        }
-    }
-
-    for (int i = 0; i < u_Spheres.length(); ++i) {
-        const Sphere sphere = u_Spheres[i];
-        const float t = IntersectSphere(ray, sphere);
-
-        if (t > Epsilon && t < hit.Distance) {
-            hit.Hit = true;
-            hit.Distance = t;
-            hit.Normal = (ray.Origin + ray.Direction * t - sphere.Origin) / sphere.Radius;
-            hit.Mat = sphere.Mat;
-        }
-    }
+    Traverse(ray, hit, false);
 
     if (hit.Hit) {
         hit.Point = ray.Origin + ray.Direction * hit.Distance;
+
+        if (hit.IsSphere) {
+            const Sphere sphere = u_Spheres[hit.Index];
+            hit.Normal = (hit.Point - sphere.Origin) / sphere.Radius;
+            hit.Mat = u_Materials[uint(u_Triangles.length()) + hit.Index];
+        }
+
+        else {
+            const Triangle tri = u_Triangles[hit.Index];
+            hit.Normal = normalize(cross(tri.Edge1, tri.Edge2));
+            hit.Mat = u_Materials[hit.Index];
+        }
+
         if (dot(hit.Normal, ray.Direction) > 0.0) hit.Normal = -hit.Normal;
     }
 
     return hit;
+}
+
+bool Occluded(Ray ray) {
+    HitInfo hit;
+    hit.Hit = false;
+    hit.Distance = MaxDistance;
+
+    Traverse(ray, hit, true);
+
+    return hit.Hit;
 }
 
 vec3 SkyColor(vec3 direction) {
@@ -196,7 +293,12 @@ void main() {
         Ray ray = cameraRay;
 
         for (int bounce = 0; bounce <= NumBounces; ++bounce) {
-            if (TraceRay(ray, seed)) {
+            // the last ray only adds light if it escapes, so any hit will do
+            if (bounce == NumBounces) {
+                if (!Occluded(ray)) total += ray.Color * SkyColor(ray.Direction);
+            }
+
+            else if (TraceRay(ray, seed)) {
                 total += ray.Color * SkyColor(ray.Direction);
                 break;
             }

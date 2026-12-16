@@ -1,4 +1,9 @@
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+#include "GLIM/System/Clock.hpp"
 
 #include "Render.hpp"
 
@@ -111,26 +116,273 @@ void Rasterizer::Render(const gl::Camera3D camera) {
 
 #pragma region Path Tracing
 
+struct GpuMaterial {
+    gl::Vector3f Color; float _pad0;
+};
+
+struct GpuTriangle {
+    gl::Vector3f A; float _pad0;
+    gl::Vector3f Edge1; float _pad1;
+    gl::Vector3f Edge2; float _pad2;
+};
+
+struct GpuSphere {
+    gl::Vector3f Origin; float Radius;
+};
+
+struct GpuNode {
+    gl::Vector3f Min; std::uint32_t First;
+    gl::Vector3f Max; std::uint32_t Count;
+};
+
+static_assert(sizeof(GpuMaterial) == 16);
+static_assert(sizeof(GpuTriangle) == 48);
+static_assert(sizeof(GpuSphere) == 16);
+static_assert(sizeof(GpuNode) == 32);
+
+constexpr std::uint32_t SphereFlag = 0x80000000u;
+constexpr int BinCount = 16;
+constexpr int MaxSahDepth = 32;
+constexpr std::uint32_t MaxLeafSize = 8;
+constexpr float TraversalCost = 1.f;
+constexpr float BoundsPadding = 1e-4f;
+
+struct Bounds {
+    gl::Vector3f Min{1e30f, 1e30f, 1e30f};
+    gl::Vector3f Max{-1e30f, -1e30f, -1e30f};
+
+    void Grow(const gl::Vector3f& p) {
+        Min = {std::min(Min.x, p.x), std::min(Min.y, p.y), std::min(Min.z, p.z)};
+        Max = {std::max(Max.x, p.x), std::max(Max.y, p.y), std::max(Max.z, p.z)};
+    }
+
+    void Grow(const Bounds& other) {
+        Grow(other.Min);
+        Grow(other.Max);
+    }
+
+    [[nodiscard]]
+    float Area() const {
+        const gl::Vector3f e = Max - Min;
+        return e.x * e.y + e.y * e.z + e.z * e.x;
+    }
+};
+
+struct BvhPrimitive {
+    Bounds Box;
+    gl::Vector3f Center;
+    std::uint32_t Index;
+    bool IsSphere;
+};
+
+static float Axis(const gl::Vector3f& v, int axis) {
+    return axis == 0 ? v.x : axis == 1 ? v.y : v.z;
+}
+
+struct BvhBuilder {
+    std::vector<BvhPrimitive>& Primitives;
+    std::vector<GpuNode> Nodes{};
+
+    std::uint32_t TriangleCount = 0, SphereCount = 0;
+
+    // stats
+    std::uint32_t LeafCount = 0, LargestLeaf = 0;
+    int Depth = 0;
+
+    void Build(std::uint32_t node, std::uint32_t first, std::uint32_t count, int depth) {
+        const auto begin = Primitives.begin() + first;
+        const auto end = begin + count;
+
+        Bounds box, centers;
+        for (auto it = begin; it != end; ++it) {
+            box.Grow(it->Box);
+            centers.Grow(it->Center);
+        }
+
+        Nodes[node].Min = box.Min;
+        Nodes[node].Max = box.Max;
+        Depth = std::max(Depth, depth);
+
+        // find the cheapest binned SAH split
+        int bestAxis = -1, bestBin = 0;
+        float bestCost = 1e30f;
+
+        auto binOf = [&centers](const BvhPrimitive& prim, int axis) {
+            const float min = Axis(centers.Min, axis);
+            const float scale = BinCount / (Axis(centers.Max, axis) - min);
+            return std::min(BinCount - 1, static_cast<int>((Axis(prim.Center, axis) - min) * scale));
+            };
+
+        for (int axis = 0; axis < 3 && count > 1 && depth < MaxSahDepth; ++axis) {
+            if (Axis(centers.Max, axis) - Axis(centers.Min, axis) < 1e-6f) continue;
+
+            struct Bin {
+                Bounds Box; std::uint32_t Count = 0;
+            } bins[BinCount];
+
+            for (auto it = begin; it != end; ++it) {
+                Bin& bin = bins[binOf(*it, axis)];
+                bin.Box.Grow(it->Box);
+                ++bin.Count;
+            }
+
+            float rightCost[BinCount]{};
+            Bounds right;
+            std::uint32_t rightCount = 0;
+
+            for (int i = BinCount - 1; i > 0; --i) {
+                right.Grow(bins[i].Box);
+                rightCount += bins[i].Count;
+                rightCost[i] = rightCount ? right.Area() * rightCount : 0.f;
+            }
+
+            Bounds left;
+            std::uint32_t leftCount = 0;
+
+            for (int i = 1; i < BinCount; ++i) {
+                left.Grow(bins[i - 1].Box);
+                leftCount += bins[i - 1].Count;
+
+                if (leftCount == 0 || leftCount == count) continue;
+
+                const float cost = left.Area() * leftCount + rightCost[i];
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestAxis = axis;
+                    bestBin = i;
+                }
+            }
+        }
+
+        // leaf or split
+        const bool splitPays = bestAxis >= 0 && TraversalCost + bestCost / box.Area() < count;
+
+        auto middle = begin;
+
+        if (count <= MaxLeafSize && !splitPays) {
+            middle = std::partition(begin, end, [](const BvhPrimitive& p) { return !p.IsSphere; });
+
+            if (middle == begin || middle == end) {
+                const bool isSphere = begin->IsSphere;
+                std::uint32_t& emitted = isSphere ? SphereCount : TriangleCount;
+
+                Nodes[node].First = emitted;
+                Nodes[node].Count = count | (isSphere ? SphereFlag : 0u);
+                emitted += count;
+
+                ++LeafCount;
+                LargestLeaf = std::max(LargestLeaf, count);
+                return;
+            }
+        }
+
+        else if (bestAxis >= 0) {
+            middle = std::partition(begin, end, [&](const BvhPrimitive& p) { return binOf(p, bestAxis) < bestBin; });
+        }
+
+        else {
+            const gl::Vector3f e = centers.Max - centers.Min;
+            const int axis = e.x > e.y && e.x > e.z ? 0 : e.y > e.z ? 1 : 2;
+
+            middle = begin + count / 2;
+            std::nth_element(begin, middle, end, [axis](const BvhPrimitive& a, const BvhPrimitive& b) {
+                return Axis(a.Center, axis) < Axis(b.Center, axis);
+                });
+        }
+
+        const std::uint32_t leftSize = static_cast<std::uint32_t>(middle - begin);
+        const std::uint32_t child = static_cast<std::uint32_t>(Nodes.size());
+
+        Nodes.resize(Nodes.size() + 2); // sort siblings next to each other
+        Nodes[node].First = child;
+        Nodes[node].Count = 0;
+
+        Build(child, first, leftSize, depth + 1);
+        Build(child + 1, first + leftSize, count - leftSize, depth + 1);
+    }
+
+    // expected cost of a random ray
+    [[nodiscard]]
+    float SahCost() const {
+        auto area = [](const GpuNode& n) { return Bounds{n.Min, n.Max}.Area(); };
+
+        float cost = 0.f;
+        for (const GpuNode& node : Nodes) {
+            const std::uint32_t count = node.Count & ~SphereFlag;
+            cost += area(node) * (count ? count : TraversalCost);
+        }
+
+        return cost / area(Nodes[0]);
+    }
+};
+
+static std::vector<GpuNode> BuildBvh(std::vector<Triangle>& triangles, std::vector<Sphere>& spheres) {
+    gl::Clock clock;
+
+    std::vector<BvhPrimitive> primitives;
+    primitives.reserve(triangles.size() + spheres.size());
+
+    auto add = [&primitives](Bounds box, std::uint32_t index, bool isSphere) {
+        const gl::Vector3f pad{BoundsPadding, BoundsPadding, BoundsPadding};
+        box.Min -= pad;
+        box.Max += pad;
+
+        primitives.push_back({box, (box.Min + box.Max) * 0.5f, index, isSphere});
+        };
+
+    for (std::uint32_t i = 0; i < triangles.size(); ++i) {
+        Bounds box;
+        box.Grow(triangles[i].A);
+        box.Grow(triangles[i].B);
+        box.Grow(triangles[i].C);
+
+        add(box, i, false);
+    }
+
+    for (std::uint32_t i = 0; i < spheres.size(); ++i) {
+        const float r = spheres[i].Radius;
+        const gl::Vector3f extent{r, r, r};
+
+        add({spheres[i].Origin - extent, spheres[i].Origin + extent}, i, true);
+    }
+
+    if (primitives.empty()) return {};
+
+    BvhBuilder builder{primitives};
+    builder.Nodes.reserve(primitives.size() * 2);
+    builder.Nodes.resize(1);
+    builder.Build(0, 0, static_cast<std::uint32_t>(primitives.size()), 0);
+
+    std::vector<Triangle> orderedTriangles;
+    std::vector<Sphere> orderedSpheres;
+    orderedTriangles.reserve(triangles.size());
+    orderedSpheres.reserve(spheres.size());
+
+    for (const BvhPrimitive& prim : primitives) {
+        if (prim.IsSphere) orderedSpheres.push_back(spheres[prim.Index]);
+        else orderedTriangles.push_back(triangles[prim.Index]);
+    }
+
+    triangles = std::move(orderedTriangles);
+    spheres = std::move(orderedSpheres);
+
+    const float milliseconds = clock.GetElapsedTime() * 1000.f;
+
+    std::printf(
+        "[BVH] %zu triangles, %zu spheres | built in %.2f ms\n"
+        "[BVH] %zu nodes, %u leaves | depth %d | prims per leaf: %.2f avg, %u max\n"
+        "[BVH] SAH cost %.2f (brute force %zu)\n",
+        triangles.size(), spheres.size(), milliseconds,
+        builder.Nodes.size(), builder.LeafCount, builder.Depth,
+        static_cast<float>(primitives.size()) / builder.LeafCount, builder.LargestLeaf,
+        builder.SahCost(), primitives.size()
+    );
+    std::fflush(stdout);
+
+    return std::move(builder.Nodes);
+}
+
 bool PathTracer::LoadScene(const Scene& scene) {
-    struct GpuMaterial {
-        gl::Vector3f Color; float _pad0;
-    };
-
-    struct GpuTriangle {
-        gl::Vector3f A; float _pad0;
-        gl::Vector3f B; float _pad1;
-        gl::Vector3f C; float _pad2;
-        GpuMaterial Mat;
-    };
-
-    struct GpuSphere {
-        gl::Vector3f Origin; float Radius;
-        GpuMaterial Mat;
-    };
-
-    static_assert(sizeof(GpuTriangle) == 64);
-    static_assert(sizeof(GpuSphere) == 32);
-
     if (!m_Shader.LoadFromFile(
         "Resources/Shaders/path/base.vert",
         "Resources/Shaders/path/base.frag"
@@ -138,23 +390,38 @@ bool PathTracer::LoadScene(const Scene& scene) {
 
     m_Vertices = gl::VertexArray(gl::PrimitiveType::Triangles);
 
-    std::vector<GpuTriangle> triangles;
+    std::vector<Triangle> triangles;
 
     for (const auto& model : scene.Models) {
-        for (const auto& tri : model.Triangles) {
-            triangles.push_back({tri.A, 0.f, tri.B, 0.f, tri.C, 0.f, {tri.Mat.Color, 0.f}});
-        }
+        triangles.insert(triangles.end(), model.Triangles.begin(), model.Triangles.end());
     }
 
-    std::vector<GpuSphere> spheres;
-    spheres.reserve(scene.Spheres.size());
+    std::vector<Sphere> spheres = scene.Spheres;
 
-    for (const auto& sphere : scene.Spheres) {
-        spheres.push_back({sphere.Origin, sphere.Radius, {sphere.Mat.Color, 0.f}});
+    const std::vector<GpuNode> nodes = BuildBvh(triangles, spheres);
+
+    std::vector<GpuTriangle> gpuTriangles;
+    std::vector<GpuSphere> gpuSpheres;
+    std::vector<GpuMaterial> materials; // all triangles first, then all spheres
+
+    gpuTriangles.reserve(triangles.size());
+    gpuSpheres.reserve(spheres.size());
+    materials.reserve(triangles.size() + spheres.size());
+
+    for (const auto& tri : triangles) {
+        gpuTriangles.push_back({tri.A, 0.f, tri.B - tri.A, 0.f, tri.C - tri.A, 0.f});
+        materials.push_back({tri.Mat.Color, 0.f});
     }
 
-    m_TriangleBuffer.Upload(triangles);
-    m_SphereBuffer.Upload(spheres);
+    for (const auto& sphere : spheres) {
+        gpuSpheres.push_back({sphere.Origin, sphere.Radius});
+        materials.push_back({sphere.Mat.Color, 0.f});
+    }
+
+    m_NodeBuffer.Upload(nodes);
+    m_TriangleBuffer.Upload(gpuTriangles);
+    m_SphereBuffer.Upload(gpuSpheres);
+    m_MaterialBuffer.Upload(materials);
 
     return true;
 }
@@ -169,6 +436,8 @@ void PathTracer::Render(const gl::Camera3D camera) {
 
     m_TriangleBuffer.Bind();
     m_SphereBuffer.Bind();
+    m_NodeBuffer.Bind();
+    m_MaterialBuffer.Bind();
 
     m_Vertices.DrawEmpty(3);
 }
