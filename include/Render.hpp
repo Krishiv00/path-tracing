@@ -3,6 +3,7 @@
 #include "Scene.hpp"
 
 #include "GLIM/Graphics.hpp"
+#include "GLIM/System/Clock.hpp"
 
 class Renderer {
 protected:
@@ -21,6 +22,8 @@ private:
 
     gl::Shader m_SkyShader;
     gl::VertexArray m_Sky;
+
+    gl::SSBO m_LightBuffer{8};
 
 public:
     virtual bool LoadScene(const Scene& scene) override;
@@ -41,6 +44,12 @@ private:
 
     gl::SSBO m_SurfaceBuffer{4};
     gl::SSBO m_LightingBuffers[2]{5, 6};
+    gl::SSBO m_AccumulationBuffer{7};
+
+    gl::Vector3f m_LastPosition, m_LastForward;
+    float m_LastFov = 0.f;
+    gl::Clock m_StillClock;
+    int m_Frame = 0;
 
     int m_Width = 0, m_Height = 0;
     bool m_Denoise = true;

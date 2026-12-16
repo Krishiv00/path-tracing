@@ -6,6 +6,7 @@ struct Surface {
     vec3 Position;
     float Distance;
     vec3 Normal;
+    float Filter;
     vec3 Albedo;
 };
 

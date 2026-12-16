@@ -21,6 +21,8 @@ uniform Camera u_Camera;
 
 struct Material {
     vec3 Color;
+    float Emission;
+    float Roughness;
 };
 
 struct Triangle {
@@ -61,6 +63,7 @@ struct Surface {
     vec3 Position;
     float Distance;
     vec3 Normal;
+    float Filter;
     vec3 Albedo;
 };
 
@@ -72,7 +75,14 @@ layout(std430, binding = 5) writeonly buffer LightingBuffer {
     vec4 u_Lighting[];
 };
 
+layout(std430, binding = 7) buffer AccumulationBuffer {
+    vec4 u_Accumulation[];
+};
+
 uniform int u_Width;
+uniform int u_Frame;
+uniform int u_Samples;
+uniform int u_Bounces;
 
 Ray ShootRay(vec2 screen) {
     const float scale = tan(u_Camera.Fov * 0.5);
@@ -85,9 +95,6 @@ Ray ShootRay(vec2 screen) {
 
     return Ray(u_Camera.Position, direction, vec3(1.0));
 }
-
-const int NumRaysPerPixel = 10;
-const int NumBounces = 1;
 
 const float Pi = 3.14159265;
 const float Epsilon = 0.001;
@@ -185,7 +192,7 @@ void IntersectLeaf(Ray ray, Node leaf, inout HitInfo hit) {
     }
 }
 
-void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
+void Traverse(Ray ray, inout HitInfo hit) {
     if (u_Nodes.length() == 0) return;
 
     const vec3 invDirection = 1.0 / mix(ray.Direction, vec3(1e-12), equal(ray.Direction, vec3(0.0)));
@@ -225,7 +232,6 @@ void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
 
         else {
             IntersectLeaf(ray, node, hit);
-            if (anyHit && hit.Hit) return;
         }
 
         do {
@@ -242,7 +248,7 @@ HitInfo Intersect(Ray ray) {
     hit.Hit = false;
     hit.Distance = MaxDistance;
 
-    Traverse(ray, hit, false);
+    Traverse(ray, hit);
 
     if (hit.Hit) {
         hit.Point = ray.Origin + ray.Direction * hit.Distance;
@@ -265,34 +271,30 @@ HitInfo Intersect(Ray ray) {
     return hit;
 }
 
-bool Occluded(Ray ray) {
-    HitInfo hit;
-    hit.Hit = false;
-    hit.Distance = MaxDistance;
-
-    Traverse(ray, hit, true);
-
-    return hit.Hit;
-}
-
 vec3 SkyColor(vec3 direction) {
     const float t = 0.5 * (direction.y + 1.0);
     return mix(vec3(1.0), vec3(0.5, 0.7, 1.0), t);
 }
 
 void Scatter(inout Ray ray, HitInfo hit, inout uint seed) {
-    const vec3 direction = hit.Normal + RandomUnitVector(seed);
+    const vec3 random = hit.Normal + RandomUnitVector(seed);
+    const vec3 diffuse = dot(random, random) > 1e-8 ? normalize(random) : hit.Normal;
+    const vec3 mirror = reflect(ray.Direction, hit.Normal);
 
     ray.Origin = hit.Point + hit.Normal * Epsilon;
-    ray.Direction = dot(direction, direction) > 1e-8 ? normalize(direction) : hit.Normal;
+    ray.Direction = normalize(mix(mirror, diffuse, hit.Mat.Roughness));
 }
 
-bool TraceRay(inout Ray ray, inout uint seed) {
+bool TraceRay(inout Ray ray, inout vec3 light, inout uint seed) {
     const HitInfo hit = Intersect(ray);
 
-    if (!hit.Hit) return true;
+    if (!hit.Hit) {
+        light += ray.Color * SkyColor(ray.Direction);
+        return true;
+    }
 
     ray.Color *= hit.Mat.Color;
+    light += ray.Color * hit.Mat.Emission;
     Scatter(ray, hit, seed);
 
     return false;
@@ -306,32 +308,31 @@ void main() {
     const HitInfo primary = Intersect(cameraRay);
 
     if (!primary.Hit) {
-        u_Surfaces[index] = Surface(vec3(0.0), -1.0, vec3(0.0), vec3(1.0));
+        u_Surfaces[index] = Surface(vec3(0.0), -1.0, vec3(0.0), 0.0, vec3(1.0));
         u_Lighting[index] = vec4(SkyColor(cameraRay.Direction), 1.0);
         return;
     }
 
     vec3 total = vec3(0.0);
 
-    for (int i = 0; i < NumRaysPerPixel; ++i) {
-        uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(i))));
+    for (int i = 0; i < u_Samples; ++i) {
+        uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(i) + Hash(uint(u_Frame)))));
 
         Ray ray = cameraRay;
         Scatter(ray, primary, seed);
 
-        for (int bounce = 1; bounce <= NumBounces; ++bounce) {
-            // the last ray only adds light if it escapes, so any hit will do
-            if (bounce == NumBounces) {
-                if (!Occluded(ray)) total += ray.Color * SkyColor(ray.Direction);
-            }
-
-            else if (TraceRay(ray, seed)) {
-                total += ray.Color * SkyColor(ray.Direction);
-                break;
-            }
+        for (int bounce = 0; bounce < u_Bounces; ++bounce) {
+            if (TraceRay(ray, total, seed)) break;
         }
     }
 
-    u_Surfaces[index] = Surface(primary.Point, primary.Distance, primary.Normal, primary.Mat.Color);
-    u_Lighting[index] = vec4(total / float(NumRaysPerPixel), 1.0);
+    vec3 light = total / float(u_Samples) + primary.Mat.Emission;
+
+    if (u_Frame > 0) light = mix(u_Accumulation[index].rgb, light, 1.0 / float(u_Frame + 1));
+    u_Accumulation[index] = vec4(light, 1.0);
+
+    const float filterAmount = primary.Mat.Emission > 0.0 ? 0.0 : primary.Mat.Roughness;
+
+    u_Surfaces[index] = Surface(primary.Point, primary.Distance, primary.Normal, filterAmount, primary.Mat.Color);
+    u_Lighting[index] = vec4(light, 1.0);
 }

@@ -38,6 +38,13 @@ static void BuildUnitSphere(gl::VertexArray& mesh) {
     }
 }
 
+struct GpuLight {
+    gl::Vector3f Position; float Size;
+    gl::Vector3f Color; float _pad0;
+};
+
+static_assert(sizeof(GpuLight) == 32);
+
 bool Rasterizer::LoadScene(const Scene& scene) {
     if (!m_Shader.LoadFromFile(
         "Resources/Shaders/raster/base.vert",
@@ -88,9 +95,18 @@ bool Rasterizer::LoadScene(const Scene& scene) {
 
     BuildUnitSphere(m_Spheres);
 
+    std::vector<GpuLight> lights;
+
     for (const auto& sphere : scene.Spheres) {
-        m_Spheres.AppendInstance(sphere.Origin, sphere.Radius, sphere.Mat.Color);
+        const bool isLight = sphere.Mat.Emission > 0.f;
+        const gl::Vector3f color = isLight ? sphere.Mat.Color * sphere.Mat.Emission : sphere.Mat.Color;
+
+        m_Spheres.AppendInstance(sphere.Origin, sphere.Radius, color);
+
+        if (isLight) lights.push_back({sphere.Origin, sphere.Radius * sphere.Radius, color, 0.f});
     }
+
+    m_LightBuffer.Upload(lights);
 
     return true;
 }
@@ -102,6 +118,8 @@ void Rasterizer::Render(const gl::Camera3D camera) {
     glDepthMask(GL_FALSE);
     m_Sky.DrawEmpty(3);
     glDepthMask(GL_TRUE);
+
+    m_LightBuffer.Bind();
 
     if (m_Vertices.GetVertexCount() > 0) {
         m_Shader.SetUniform("u_Camera", camera);
@@ -117,7 +135,8 @@ void Rasterizer::Render(const gl::Camera3D camera) {
 #pragma region Path Tracing
 
 struct GpuMaterial {
-    gl::Vector3f Color; float _pad0;
+    gl::Vector3f Color; float Emission;
+    float Roughness; float _pad0[3];
 };
 
 struct GpuTriangle {
@@ -135,7 +154,7 @@ struct GpuNode {
     gl::Vector3f Max; std::uint32_t Count;
 };
 
-static_assert(sizeof(GpuMaterial) == 16);
+static_assert(sizeof(GpuMaterial) == 32);
 static_assert(sizeof(GpuTriangle) == 48);
 static_assert(sizeof(GpuSphere) == 16);
 static_assert(sizeof(GpuNode) == 32);
@@ -417,12 +436,12 @@ bool PathTracer::LoadScene(const Scene& scene) {
 
     for (const auto& tri : triangles) {
         gpuTriangles.push_back({tri.A, 0.f, tri.B - tri.A, 0.f, tri.C - tri.A, 0.f});
-        materials.push_back({tri.Mat.Color, 0.f});
+        materials.push_back({tri.Mat.Color, tri.Mat.Emission, tri.Mat.Roughness});
     }
 
     for (const auto& sphere : spheres) {
         gpuSpheres.push_back({sphere.Origin, sphere.Radius});
-        materials.push_back({sphere.Mat.Color, 0.f});
+        materials.push_back({sphere.Mat.Color, sphere.Mat.Emission, sphere.Mat.Roughness});
     }
 
     m_NodeBuffer.Upload(nodes);
@@ -436,6 +455,7 @@ bool PathTracer::LoadScene(const Scene& scene) {
 void PathTracer::resizeBuffers(int width, int height) {
     m_Width = width;
     m_Height = height;
+    m_Frame = 0;
 
     const std::size_t pixels = static_cast<std::size_t>(width) * height;
 
@@ -444,10 +464,15 @@ void PathTracer::resizeBuffers(int width, int height) {
     for (auto& buffer : m_LightingBuffers) {
         buffer.Allocate(pixels * 16);
     }
+
+    m_AccumulationBuffer.Allocate(pixels * 16);
 }
 
 void PathTracer::Render(const gl::Camera3D camera) {
     constexpr int DenoisePasses = 3;
+    constexpr int StillSamples = 4, StillBounces = 4;
+    constexpr int MovingSamples = 1, MovingBounces = 2;
+    constexpr float SettleTime = 0.1f;
 
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
@@ -456,6 +481,20 @@ void PathTracer::Render(const gl::Camera3D camera) {
     if (width <= 0 || height <= 0) return; // minimized
 
     if (width != m_Width || height != m_Height) resizeBuffers(width, height);
+
+    if (
+        camera.GetPosition() != m_LastPosition ||
+        camera.GetForward() != m_LastForward ||
+        camera.GetFov() != m_LastFov
+    ) {
+        m_LastPosition = camera.GetPosition();
+        m_LastForward = camera.GetForward();
+        m_LastFov = camera.GetFov();
+        m_StillClock.Restart();
+    }
+
+    const bool moving = m_StillClock.GetElapsedTime() < SettleTime;
+    if (moving) m_Frame = 0;
 
     auto bindLighting = [this](int source) {
         m_LightingBuffers[source].SetBinding(5);
@@ -476,7 +515,11 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_NodeBuffer.Bind();
     m_MaterialBuffer.Bind();
     m_SurfaceBuffer.Bind();
+    m_AccumulationBuffer.Bind();
 
+    m_Shader.SetUniform<int>("u_Frame", m_Frame);
+    m_Shader.SetUniform<int>("u_Samples", moving ? MovingSamples : StillSamples);
+    m_Shader.SetUniform<int>("u_Bounces", moving ? MovingBounces : StillBounces);
     m_Shader.SetUniform<int>("u_Width", width);
 
     int source = 0;
@@ -492,6 +535,9 @@ void PathTracer::Render(const gl::Camera3D camera) {
 
     if (m_Denoise) {
         m_DenoiseShader.SetUniform<int>("u_Size", width, height);
+
+        // the filter fades out as the accumulated image converges
+        m_DenoiseShader.SetUniform<float>("u_Strength", 1.f / (1.f + 0.1f * m_Frame));
 
         for (int pass = 0; pass < DenoisePasses; ++pass) {
             bindLighting(source);
@@ -510,4 +556,6 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_Vertices.DrawEmpty(3);
 
     gl::Barrier(gl::BarrierType::Storage);
+
+    if (!moving) ++m_Frame;
 }

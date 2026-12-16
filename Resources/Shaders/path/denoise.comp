@@ -6,6 +6,7 @@ struct Surface {
     vec3 Position;
     float Distance;
     vec3 Normal;
+    float Filter;
     vec3 Albedo;
 };
 
@@ -23,6 +24,7 @@ layout(std430, binding = 6) writeonly buffer OutputBuffer {
 
 uniform ivec2 u_Size;
 uniform int u_Step;
+uniform float u_Strength;
 
 const int Radius = 2;
 const float Kernel[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
@@ -37,8 +39,7 @@ void main() {
     const int index = pixel.y * u_Size.x + pixel.x;
     const Surface center = u_Surfaces[index];
 
-    // the sky has no noise
-    if (center.Distance < 0.0) {
+    if (center.Distance < 0.0 || center.Filter == 0.0) {
         u_Output[index] = u_Lighting[index];
         return;
     }
@@ -53,11 +54,13 @@ void main() {
 
             const int other = q.y * u_Size.x + q.x;
             const Surface surface = u_Surfaces[other];
-            if (surface.Distance < 0.0) continue;
+            if (surface.Distance < 0.0 || surface.Filter == 0.0) continue;
 
             const float facing = pow(max(dot(center.Normal, surface.Normal), 0.0), NormalPower);
             const float offPlane = abs(dot(center.Normal, surface.Position - center.Position));
-            const float weight = Kernel[abs(x)] * Kernel[abs(y)] * facing * exp(-offPlane / (PlaneTolerance * center.Distance));
+            float weight = Kernel[abs(x)] * Kernel[abs(y)] * facing * exp(-offPlane / (PlaneTolerance * center.Distance));
+
+            if (other != index) weight *= center.Filter * center.Filter * u_Strength;
 
             total += u_Lighting[other].rgb * weight;
             totalWeight += weight;

@@ -14,54 +14,31 @@ Application::Application() {
 
     // --- load scene ---
     {
-        auto quad = [](Model& m, gl::Vector3f a, gl::Vector3f b, gl::Vector3f c, gl::Vector3f d, gl::Vector3f color) {
-            m.Triangles.push_back({a, b, c, color});
-            m.Triangles.push_back({a, c, d, color});
+        auto quad = [](Model& m, gl::Vector3f a, gl::Vector3f b, gl::Vector3f c, gl::Vector3f d, Material material) {
+            m.Triangles.push_back({a, b, c, material});
+            m.Triangles.push_back({a, c, d, material});
             };
 
         Model& floor = m_Scene.Models.emplace_back();
-
-        for (int x = 0; x < 10; ++x) {
-            for (int z = -5; z < 5; ++z) {
-                const float x0 = 2.f * x, x1 = x0 + 2.f;
-                const float z0 = 2.f * z, z1 = z0 + 2.f;
-                const gl::Vector3f color = (x + z) % 2 == 0 ? gl::Vector3f{0.75f, 0.75f, 0.72f} : gl::Vector3f{0.22f, 0.24f, 0.28f};
-
-                quad(floor, {x0, -1, z0}, {x0, -1, z1}, {x1, -1, z1}, {x1, -1, z0}, color);
-            }
-        }
+        quad(floor, {0, -1, -6}, {0, -1, 6}, {12, -1, 6}, {12, -1, -6}, {{0.7f, 0.7f, 0.68f}});
 
         {
             Model& cube = m_Scene.Models.emplace_back();
 
-            const float x0 = 6, x1 = 8, y0 = -1, y1 = 1, z0 = -4.5f, z1 = -2.5f;
+            const float x0 = 6.5f, x1 = 8, y0 = -1, y1 = 0.5f, z0 = -0.5f, z1 = 1;
             const gl::Vector3f color{0.95f, 0.65f, 0.15f};
 
-            quad(cube, {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, color); // front
-            quad(cube, {x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, color); // back
-            quad(cube, {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, color); // right
-            quad(cube, {x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, color); // left
-            quad(cube, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, color); // top
-        }
-
-        {
-            Model& pyramid = m_Scene.Models.emplace_back();
-
-            const gl::Vector3f p0{6, -1, 2.5f}, p1{6, -1, 5}, p2{8.5f, -1, 5}, p3{8.5f, -1, 2.5f};
-            const gl::Vector3f apex{7.25f, 2, 3.75f};
-            const gl::Vector3f color{0.2f, 0.7f, 0.4f};
-
-            pyramid.Triangles.push_back({p0, p1, apex, color});
-            pyramid.Triangles.push_back({p1, p2, apex, color});
-            pyramid.Triangles.push_back({p2, p3, apex, color});
-            pyramid.Triangles.push_back({p3, p0, apex, color});
+            quad(cube, {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, {color});
+            quad(cube, {x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {color});
+            quad(cube, {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {color});
+            quad(cube, {x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {color});
+            quad(cube, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, {color});
         }
 
         m_Scene.Spheres = {
-            {{8, 0.5f, 0}, 1.5f, {{0.15f, 0.35f, 0.9f}}},
-            {{5, -0.3f, -1.5f}, 0.7f, {{0.9f, 0.15f, 0.15f}}},
-            {{4.5f, -0.5f, 1.3f}, 0.5f, {{0.9f, 0.9f, 0.92f}}},
-            {{3.5f, -0.75f, 0}, 0.25f, {{0.65f, 0.2f, 0.8f}}}
+            {{6, 0, -2.2f}, 1.f, {{0.9f, 0.9f, 0.92f}, 0.f, 0.f}},
+            {{5, -0.4f, 2}, 0.6f, {{0.9f, 0.15f, 0.15f}, 0.f, 0.5f}},
+            {{5, 2, 0}, 0.6f, {{1.f, 0.9f, 0.75f}, 10.f}}
         };
 
         m_Camera.SetPosition(gl::Vector3f(-1, 1.5f, 0));

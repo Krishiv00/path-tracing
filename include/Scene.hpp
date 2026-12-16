@@ -6,6 +6,8 @@
 
 struct Material {
     gl::Vector3f Color;
+    float Emission = 0.f;
+    float Roughness = 1.f;
 };
 
 struct Triangle {

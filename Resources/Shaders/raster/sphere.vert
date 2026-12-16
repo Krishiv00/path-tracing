@@ -7,6 +7,7 @@ layout(location = 3) in vec3 a_Color;
 
 out vec3 v_Normal;
 out vec3 v_Color;
+out vec3 v_Position;
 
 uniform mat4 u_Camera;
 
@@ -14,4 +15,5 @@ void main() {
     gl_Position = u_Camera * vec4(a_Origin + a_Position * a_Radius, 1);
     v_Normal = a_Position;
     v_Color = a_Color;
+    v_Position = a_Origin + a_Position * a_Radius;
 }
