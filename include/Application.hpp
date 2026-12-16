@@ -12,6 +12,10 @@ class Application {
 private:
     void handleCameraMovement(float deltaTime);
     void handleObjectMovement(float deltaTime);
+    void updateEditorCamera(float deltaTime);
+    void stopCameraMotion();
+    void focusSelection();
+    gl::Vector3f cameraPivot();
 
     gl::Window m_Window;
     gl::Camera3D m_Camera;
@@ -23,6 +27,15 @@ private:
 
     bool m_Orbiting = false;
     gl::Vector3f m_OrbitPivot;
+
+    float m_PendingYaw = 0.f;
+    float m_PendingPitch = 0.f;
+    float m_PendingZoom = 0.f;
+    gl::Vector3f m_ZoomTarget;
+    gl::Vector3f m_Velocity;
+    gl::Vector3f m_PendingPan;
+    float m_FocusDistance = 6.f;
+    float m_MinZoomDistance = 0.3f;
 
     std::unique_ptr<Renderer> m_Renderer;
 

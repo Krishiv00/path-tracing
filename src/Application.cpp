@@ -69,13 +69,17 @@ void Application::HandleEvents() {
             }
 
             else if (key->Scancode == gl::Keyboard::Scancode::E) {
-                if (!m_Window.IsMouseCaptured()) m_Gizmo.Cycle(m_Scene);
+                if (!m_Window.IsMouseCaptured()) {
+                    m_Gizmo.Cycle(m_Scene);
+                    focusSelection();
+                }
             }
 
             else if (key->Scancode == gl::Keyboard::Scancode::Tab) {
                 m_Window.SetMouseCaptured(!m_Window.IsMouseCaptured());
                 m_Gizmo.Release();
                 m_Orbiting = false;
+                stopCameraMotion();
             }
 
             else if (
@@ -133,26 +137,20 @@ void Application::HandleEvents() {
             }
 
             else if (m_Orbiting) {
-                const gl::Vector3f offset = m_Camera.GetPosition() - m_OrbitPivot;
-                const float r = Dot(offset, m_Camera.GetRight());
-                const float u = Dot(offset, m_Camera.GetUp());
-                const float f = Dot(offset, m_Camera.GetForward());
-
-                m_Camera.Rotate(gl::Vector2f(
-                    static_cast<float>(moved->Delta.x) * sensitivity,
-                    static_cast<float>(-moved->Delta.y) * sensitivity
-                ));
-
-                m_Camera.SetPosition(m_OrbitPivot + m_Camera.GetRight() * r + m_Camera.GetUp() * u + m_Camera.GetForward() * f);
+                m_PendingYaw += static_cast<float>(moved->Delta.x) * sensitivity;
+                m_PendingPitch += static_cast<float>(-moved->Delta.y) * sensitivity;
             }
         }
 
         else if (const auto* wheel = event->GetIf<gl::Event::MouseWheelScrolled>()) {
-            gl::Vector3f target;
-            const float distance = m_Gizmo.Center(m_Scene, target) ? std::sqrt((target - m_Camera.GetPosition()).LengthSquared()) : 0.f;
-            const float step = std::max(0.5f, distance * 0.1f);
+            if (m_Window.IsMouseCaptured()) {
+                m_Camera.Move(m_Camera.GetForward() * (wheel->Delta.y * 0.5f));
+            }
 
-            m_Camera.Move(m_Camera.GetForward() * (wheel->Delta.y * step));
+            else {
+                m_ZoomTarget = cameraPivot();
+                m_PendingZoom += wheel->Delta.y;
+            }
         }
 
         else if (const auto* pressed = event->GetIf<gl::Event::MouseButtonPressed>()) {
@@ -161,13 +159,17 @@ void Application::HandleEvents() {
 
                 if (pressed->Button == gl::Mouse::Button::Left) {
                     const auto size = m_Window.GetSize();
+                    m_PendingPan = gl::Vector3f();
+
+                    const int previous = m_Gizmo.Selected();
                     m_Gizmo.Press(m_Scene, m_Camera, gl::Vector2f(static_cast<float>(size.x), static_cast<float>(size.y)), m_Mouse);
+
+                    if (m_Gizmo.Selected() != previous) focusSelection();
                 }
 
                 else if (pressed->Button == gl::Mouse::Button::Right) {
-                    if (!m_Gizmo.Center(m_Scene, m_OrbitPivot)) {
-                        m_OrbitPivot = m_Camera.GetPosition() + m_Camera.GetForward() * 5.f;
-                    }
+                    stopCameraMotion();
+                    m_OrbitPivot = cameraPivot();
 
                     m_Orbiting = true;
                 }
@@ -185,6 +187,87 @@ void Application::HandleEvents() {
     }
 }
 
+void Application::stopCameraMotion() {
+    m_PendingYaw = m_PendingPitch = m_PendingZoom = 0.f;
+    m_PendingPan = gl::Vector3f();
+}
+
+void Application::focusSelection() {
+    stopCameraMotion();
+    m_Velocity = gl::Vector3f();
+
+    gl::Vector3f center;
+    if (!m_Gizmo.Center(m_Scene, center)) return;
+
+    const float current = std::sqrt((center - m_Camera.GetPosition()).LengthSquared());
+    const float distance = std::max(current, m_Gizmo.HalfThickness(m_Scene) + 0.3f);
+
+    m_PendingPan = center - m_Camera.GetForward() * distance - m_Camera.GetPosition();
+    m_FocusDistance = distance;
+}
+
+gl::Vector3f Application::cameraPivot() {
+    gl::Vector3f center;
+
+    if (m_Gizmo.Center(m_Scene, center) && Dot(center - m_Camera.GetPosition(), m_Camera.GetForward()) > 0.f) {
+        m_FocusDistance = std::sqrt((center - m_Camera.GetPosition()).LengthSquared());
+        m_MinZoomDistance = m_Gizmo.HalfThickness(m_Scene) + 0.3f;
+        return center;
+    }
+
+    m_MinZoomDistance = 0.3f;
+    return m_Camera.GetPosition() + m_Camera.GetForward() * m_FocusDistance;
+}
+
+void Application::updateEditorCamera(float deltaTime) {
+    constexpr float OrbitResponse = 22.f;
+    constexpr float ZoomResponse = 14.f;
+    constexpr float ZoomPerNotch = 0.85f;
+
+    auto share = [deltaTime](float response) { return 1.f - std::exp(-response * deltaTime); };
+
+    if (m_PendingYaw != 0.f || m_PendingPitch != 0.f) {
+        float k = share(OrbitResponse);
+        if (std::hypot(m_PendingYaw, m_PendingPitch) < 5e-4f) k = 1.f;
+
+        const gl::Vector3f offset = m_Camera.GetPosition() - m_OrbitPivot;
+        const float r = Dot(offset, m_Camera.GetRight());
+        const float u = Dot(offset, m_Camera.GetUp());
+        const float f = Dot(offset, m_Camera.GetForward());
+
+        m_Camera.Rotate(gl::Vector2f(m_PendingYaw * k, m_PendingPitch * k));
+        m_Camera.SetPosition(m_OrbitPivot + m_Camera.GetRight() * r + m_Camera.GetUp() * u + m_Camera.GetForward() * f);
+
+        m_PendingYaw *= 1.f - k;
+        m_PendingPitch *= 1.f - k;
+    }
+
+    if (m_PendingPan.LengthSquared() > 0.f) {
+        float k = share(10.f);
+        if (m_PendingPan.LengthSquared() < 1e-6f) k = 1.f;
+
+        m_Camera.Move(m_PendingPan * k);
+        m_PendingPan = m_PendingPan * (1.f - k);
+    }
+
+    if (m_PendingZoom != 0.f) {
+        float k = share(ZoomResponse);
+        if (std::abs(m_PendingZoom) < 0.01f) k = 1.f;
+
+        const gl::Vector3f offset = m_Camera.GetPosition() - m_ZoomTarget;
+        const float distance = std::sqrt(offset.LengthSquared());
+        float factor = std::pow(ZoomPerNotch, m_PendingZoom * k);
+
+        if (factor < 1.f) factor = std::max(factor, std::min(1.f, m_MinZoomDistance / std::max(distance, 1e-4f)));
+
+        m_Camera.SetPosition(m_ZoomTarget + offset * factor);
+        m_PendingPan = m_PendingPan * factor;
+        m_FocusDistance = std::max(distance * factor, m_MinZoomDistance);
+
+        m_PendingZoom *= 1.f - k;
+    }
+}
+
 void Application::handleCameraMovement(float deltaTime) {
     const gl::Vector3f forward = m_Camera.GetForward();
     const gl::Vector3f right = m_Camera.GetRight();
@@ -199,9 +282,17 @@ void Application::handleCameraMovement(float deltaTime) {
     if (gl::Keyboard::IsKeyPressed(gl::Keyboard::Scancode::Space)) move += up;
     if (gl::Keyboard::IsKeyPressed(gl::Keyboard::Scancode::LShift)) move -= up;
 
-    if (move.LengthSquared() > 0.f) {
-        m_Camera.Move(move.Normalize() * (4.f * deltaTime));
-    }
+    gl::Vector3f wanted;
+    if (move.LengthSquared() > 0.f) wanted = move.Normalize() * 4.f;
+
+    if (wanted.LengthSquared() > 0.f) m_PendingPan = gl::Vector3f();
+
+    m_Velocity += (wanted - m_Velocity) * (1.f - std::exp(-12.f * deltaTime));
+    if (wanted.LengthSquared() == 0.f && m_Velocity.LengthSquared() < 1e-3f) m_Velocity = gl::Vector3f();
+
+    if (m_Velocity.LengthSquared() > 0.f) m_Camera.Move(m_Velocity * deltaTime);
+
+    updateEditorCamera(deltaTime);
 }
 
 void Application::handleObjectMovement(float deltaTime) {

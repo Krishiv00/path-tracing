@@ -81,7 +81,6 @@ layout(std430, binding = 7) buffer AccumulationBuffer {
 
 uniform int u_Width;
 uniform int u_Frame;
-uniform int u_Samples;
 uniform int u_Bounces;
 
 Ray ShootRay(vec2 screen) {
@@ -313,20 +312,15 @@ void main() {
         return;
     }
 
-    vec3 total = vec3(0.0);
+    uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
+    vec3 light = vec3(primary.Mat.Emission);
 
-    for (int i = 0; i < u_Samples; ++i) {
-        uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(i) + Hash(uint(u_Frame)))));
+    Ray ray = cameraRay;
+    Scatter(ray, primary, seed);
 
-        Ray ray = cameraRay;
-        Scatter(ray, primary, seed);
-
-        for (int bounce = 0; bounce < u_Bounces; ++bounce) {
-            if (TraceRay(ray, total, seed)) break;
-        }
+    for (int bounce = 0; bounce < u_Bounces; ++bounce) {
+        if (TraceRay(ray, light, seed)) break;
     }
-
-    vec3 light = total / float(u_Samples) + primary.Mat.Emission;
 
     if (u_Frame > 0) light = mix(u_Accumulation[index].rgb, light, 1.0 / float(u_Frame + 1));
     u_Accumulation[index] = vec4(light, 1.0);

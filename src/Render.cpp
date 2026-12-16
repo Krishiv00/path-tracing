@@ -180,8 +180,8 @@ struct Bounds {
     }
 
     void Grow(const Bounds& other) {
-        Grow(other.Min);
-        Grow(other.Max);
+        Min = {std::min(Min.x, other.Min.x), std::min(Min.y, other.Min.y), std::min(Min.z, other.Min.z)};
+        Max = {std::max(Max.x, other.Max.x), std::max(Max.y, other.Max.y), std::max(Max.z, other.Max.z)};
     }
 
     [[nodiscard]]
@@ -482,8 +482,7 @@ void PathTracer::resizeBuffers(int width, int height) {
 
 void PathTracer::Render(const gl::Camera3D camera) {
     constexpr int DenoisePasses = 3;
-    constexpr int StillSamples = 4, StillBounces = 4;
-    constexpr int MovingSamples = 1, MovingBounces = 2;
+    constexpr int StillBounces = 4, MovingBounces = 2;
     constexpr float SettleTime = 0.1f;
 
     GLint viewport[4];
@@ -530,7 +529,6 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_AccumulationBuffer.Bind();
 
     m_Shader.SetUniform<int>("u_Frame", m_Frame);
-    m_Shader.SetUniform<int>("u_Samples", moving ? MovingSamples : StillSamples);
     m_Shader.SetUniform<int>("u_Bounces", moving ? MovingBounces : StillBounces);
     m_Shader.SetUniform<int>("u_Width", width);
 

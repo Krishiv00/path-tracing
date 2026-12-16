@@ -153,6 +153,14 @@ void Gizmo::bounds(const Scene& scene, gl::Vector3f& min, gl::Vector3f& max) con
     }
 }
 
+float Gizmo::HalfThickness(const Scene& scene) const {
+    gl::Vector3f min, max;
+    bounds(scene, min, max);
+
+    const gl::Vector3f size = max - min;
+    return 0.5f * std::min({size.x, size.y, size.z});
+}
+
 float Gizmo::ringRadius(const Scene& scene, gl::Vector3f center) const {
     float farthest = 0.f;
 

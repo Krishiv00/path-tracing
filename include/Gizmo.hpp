@@ -40,6 +40,12 @@ public:
 
     bool Center(const Scene& scene, gl::Vector3f& center) const;
 
+    float HalfThickness(const Scene& scene) const;
+
+    int Selected() const {
+        return m_Selected;
+    }
+
     void Cycle(const Scene& scene);
     void Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse);
     void Release() {
