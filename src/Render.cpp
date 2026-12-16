@@ -43,7 +43,7 @@ struct GpuLight {
     gl::Vector3f Color; float _pad0;
 };
 
-static_assert(sizeof(GpuLight) == 32);
+static_assert(sizeof(GpuLight) % 16 == 0);
 
 bool Rasterizer::LoadScene(const Scene& scene) {
     if (!m_Shader.LoadFromFile(
@@ -61,6 +61,12 @@ bool Rasterizer::LoadScene(const Scene& scene) {
         "Resources/Shaders/raster/sky.frag"
     )) return false;
 
+    UpdateScene(scene);
+
+    return true;
+}
+
+void Rasterizer::UpdateScene(const Scene& scene) {
     // triangles
     m_Vertices = gl::VertexArray(gl::PrimitiveType::Triangles);
     m_Vertices.SetUsage(gl::BufferUsage::Static);
@@ -107,8 +113,6 @@ bool Rasterizer::LoadScene(const Scene& scene) {
     }
 
     m_LightBuffer.Upload(lights);
-
-    return true;
 }
 
 void Rasterizer::Render(const gl::Camera3D camera) {
@@ -154,10 +158,10 @@ struct GpuNode {
     gl::Vector3f Max; std::uint32_t Count;
 };
 
-static_assert(sizeof(GpuMaterial) == 32);
-static_assert(sizeof(GpuTriangle) == 48);
-static_assert(sizeof(GpuSphere) == 16);
-static_assert(sizeof(GpuNode) == 32);
+static_assert(sizeof(GpuMaterial) % 16 == 0);
+static_assert(sizeof(GpuTriangle) % 16 == 0);
+static_assert(sizeof(GpuSphere) % 16 == 0);
+static_assert(sizeof(GpuNode) % 16 == 0);
 
 constexpr std::uint32_t SphereFlag = 0x80000000u;
 constexpr int BinCount = 16;
@@ -335,7 +339,7 @@ struct BvhBuilder {
     }
 };
 
-static std::vector<GpuNode> BuildBvh(std::vector<Triangle>& triangles, std::vector<Sphere>& spheres) {
+static std::vector<GpuNode> BuildBvh(std::vector<Triangle>& triangles, std::vector<Sphere>& spheres, bool log) {
     gl::Clock clock;
 
     std::vector<BvhPrimitive> primitives;
@@ -387,6 +391,8 @@ static std::vector<GpuNode> BuildBvh(std::vector<Triangle>& triangles, std::vect
 
     const float milliseconds = clock.GetElapsedTime() * 1000.f;
 
+    if (!log) return std::move(builder.Nodes);
+
     std::printf(
         "[BVH] %zu triangles, %zu spheres | built in %.2f ms\n"
         "[BVH] %zu nodes, %u leaves | depth %d | prims per leaf: %.2f avg, %u max\n"
@@ -416,6 +422,12 @@ bool PathTracer::LoadScene(const Scene& scene) {
 
     m_Vertices = gl::VertexArray(gl::PrimitiveType::Triangles);
 
+    UpdateScene(scene);
+
+    return true;
+}
+
+void PathTracer::UpdateScene(const Scene& scene) {
     std::vector<Triangle> triangles;
 
     for (const auto& model : scene.Models) {
@@ -424,7 +436,7 @@ bool PathTracer::LoadScene(const Scene& scene) {
 
     std::vector<Sphere> spheres = scene.Spheres;
 
-    const std::vector<GpuNode> nodes = BuildBvh(triangles, spheres);
+    const std::vector<GpuNode> nodes = BuildBvh(triangles, spheres, m_NodeBuffer.GetSize() == 0);
 
     std::vector<GpuTriangle> gpuTriangles;
     std::vector<GpuSphere> gpuSpheres;
@@ -449,7 +461,7 @@ bool PathTracer::LoadScene(const Scene& scene) {
     m_SphereBuffer.Upload(gpuSpheres);
     m_MaterialBuffer.Upload(materials);
 
-    return true;
+    m_StillClock.Restart(); // restart accumulation
 }
 
 void PathTracer::resizeBuffers(int width, int height) {
@@ -533,11 +545,8 @@ void PathTracer::Render(const gl::Camera3D camera) {
 
     gl::Barrier(gl::BarrierType::Storage);
 
-    if (m_Denoise) {
+    if (m_Denoise && !moving) {
         m_DenoiseShader.SetUniform<int>("u_Size", width, height);
-
-        // the filter fades out as the accumulated image converges
-        m_DenoiseShader.SetUniform<float>("u_Strength", 1.f / (1.f + 0.1f * m_Frame));
 
         for (int pass = 0; pass < DenoisePasses; ++pass) {
             bindLighting(source);

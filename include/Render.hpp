@@ -12,6 +12,7 @@ protected:
 
 public:
     virtual bool LoadScene(const Scene& scene) = 0;
+    virtual void UpdateScene(const Scene& scene) = 0;
     virtual void Render(const gl::Camera3D camera) = 0;
 };
 
@@ -27,6 +28,7 @@ private:
 
 public:
     virtual bool LoadScene(const Scene& scene) override;
+    virtual void UpdateScene(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
 };
 
@@ -60,5 +62,6 @@ public:
     }
 
     virtual bool LoadScene(const Scene& scene) override;
+    virtual void UpdateScene(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
 };
