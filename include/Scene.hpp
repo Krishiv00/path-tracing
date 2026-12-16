@@ -4,15 +4,19 @@
 
 #include "GLIM/System/Vector3.hpp"
 
+struct Material {
+    gl::Vector3f Color;
+};
+
 struct Triangle {
     gl::Vector3f A, B, C;
-    gl::Vector3f Color;
+    Material Mat;
 };
 
 struct Sphere {
     gl::Vector3f Origin;
-    gl::Vector3f Color;
     float Radius;
+    Material Mat;
 };
 
 struct Model {

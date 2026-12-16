@@ -44,6 +44,11 @@ bool Rasterizer::LoadScene(const Scene& scene) {
         "Resources/Shaders/raster/base.frag"
     )) return false;
 
+    if (!m_SkyShader.LoadFromFile(
+        "Resources/Shaders/raster/sky.vert",
+        "Resources/Shaders/raster/sky.frag"
+    )) return false;
+
     // triangles
     m_Vertices = gl::VertexArray(gl::PrimitiveType::Triangles);
     m_Vertices.SetUsage(gl::BufferUsage::Static);
@@ -59,9 +64,9 @@ bool Rasterizer::LoadScene(const Scene& scene) {
             const gl::Vector3f normal = edge1.Cross(edge2).Normalize();
 
             m_Vertices.Append(
-                tri.A, normal, tri.Color,
-                tri.B, normal, tri.Color,
-                tri.C, normal, tri.Color
+                tri.A, normal, tri.Mat.Color,
+                tri.B, normal, tri.Mat.Color,
+                tri.C, normal, tri.Mat.Color
             );
         }
     }
@@ -79,13 +84,20 @@ bool Rasterizer::LoadScene(const Scene& scene) {
     BuildUnitSphere(m_Spheres);
 
     for (const auto& sphere : scene.Spheres) {
-        m_Spheres.AppendInstance(sphere.Origin, sphere.Radius, sphere.Color);
+        m_Spheres.AppendInstance(sphere.Origin, sphere.Radius, sphere.Mat.Color);
     }
 
     return true;
 }
 
 void Rasterizer::Render(const gl::Camera3D camera) {
+    m_SkyShader.SetUniform<glm::mat4>("u_InverseCamera", glm::inverse(camera.GetVP()));
+    m_SkyShader.SetUniform<gl::Vector3f>("u_CameraPosition", camera.GetPosition());
+
+    glDepthMask(GL_FALSE);
+    m_Sky.DrawEmpty(3);
+    glDepthMask(GL_TRUE);
+
     m_Shader.SetUniform("u_Camera", camera);
     m_Vertices.Draw();
 

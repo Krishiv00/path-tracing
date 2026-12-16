@@ -58,10 +58,10 @@ Application::Application() {
         }
 
         m_Scene.Spheres = {
-            {{8, 0.5f, 0}, {0.15f, 0.35f, 0.9f}, 1.5f},
-            {{5, -0.3f, -1.5f}, {0.9f, 0.15f, 0.15f}, 0.7f},
-            {{4.5f, -0.5f, 1.3f}, {0.9f, 0.9f, 0.92f}, 0.5f},
-            {{3.5f, -0.75f, 0}, {0.65f, 0.2f, 0.8f}, 0.25f}
+            {{8, 0.5f, 0}, 1.5f, {{0.15f, 0.35f, 0.9f}}},
+            {{5, -0.3f, -1.5f}, 0.7f, {{0.9f, 0.15f, 0.15f}}},
+            {{4.5f, -0.5f, 1.3f}, 0.5f, {{0.9f, 0.9f, 0.92f}}},
+            {{3.5f, -0.75f, 0}, 0.25f, {{0.65f, 0.2f, 0.8f}}}
         };
 
         m_Camera.SetPosition(gl::Vector3f(-1, 1.5f, 0));
@@ -77,6 +77,10 @@ void Application::HandleEvents() {
         if (const auto* key = event->GetIf<gl::Event::KeyPressed>()) {
             if (key->Scancode == gl::Keyboard::Scancode::Escape) {
                 m_Window.Close();
+            }
+
+            else if (key->Scancode == gl::Keyboard::Scancode::F11) {
+                m_Window.ToggleFullscreen();
             }
 
             else if (

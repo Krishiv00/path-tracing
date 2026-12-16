@@ -19,6 +19,9 @@ private:
     gl::Shader m_SphereShader;
     gl::VertexArray m_Spheres;
 
+    gl::Shader m_SkyShader;
+    gl::VertexArray m_Sky;
+
 public:
     virtual bool LoadScene(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
