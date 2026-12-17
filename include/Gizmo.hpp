@@ -12,6 +12,7 @@ enum class Tool {
 
 class Gizmo {
 private:
+    bool valid(const Scene& scene) const;
     bool handles(const Scene& scene) const;
     void bounds(const Scene& scene, gl::Vector3f& min, gl::Vector3f& max) const;
     float ringRadius(const Scene& scene, gl::Vector3f center) const;
@@ -47,6 +48,10 @@ public:
     }
 
     void Cycle(const Scene& scene);
+    void SelectLast(const Scene& scene);
+
+    bool Delete(Scene& scene);
+
     void Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse);
     void Release() {
         m_Axis = -1;

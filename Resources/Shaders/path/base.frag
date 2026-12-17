@@ -2,10 +2,11 @@
 
 in vec2 v_Screen;
 
+out vec4 FragColor;
+
 struct Ray {
     vec3 Origin;
     vec3 Direction;
-    vec3 Color;
 };
 
 struct Camera {
@@ -14,7 +15,7 @@ struct Camera {
     vec3 Right;
     vec3 Up;
     float Aspect;
-    float Fov;
+    float Scale;
 };
 
 uniform Camera u_Camera;
@@ -23,7 +24,6 @@ struct Material {
     vec3 Color;
     float Emission;
     float Roughness;
-    float LightChance;
 };
 
 struct Triangle {
@@ -60,49 +60,47 @@ layout(std430, binding = 3) readonly buffer MaterialBuffer {
     Material u_Materials[];
 };
 
-struct Surface {
-    vec3 Position;
-    float Distance;
-    vec3 Normal;
-    float Filter;
-    vec3 Albedo;
-};
-
-layout(std430, binding = 4) writeonly buffer SurfaceBuffer {
-    Surface u_Surfaces[];
-};
-
-layout(std430, binding = 5) writeonly buffer LightingBuffer {
-    vec4 u_Lighting[];
-};
-
-layout(std430, binding = 7) buffer AccumulationBuffer {
+layout(std430, binding = 4) buffer AccumulationBuffer {
     vec4 u_Accumulation[];
 };
 
+struct Instance {
+    mat4 ToWorld;
+    mat4 ToLocal;
+    uint Root;
+};
+
+layout(std430, binding = 6) readonly buffer InstanceBuffer {
+    Instance u_Instances[];
+};
+
 struct Emitter {
+    uint Instance;
     uint Index;
     float Cdf;
 };
 
-layout(std430, binding = 9) readonly buffer EmitterBuffer {
+layout(std430, binding = 5) readonly buffer EmitterBuffer {
     Emitter u_Emitters[];
 };
 
 uniform int u_Width;
 uniform int u_Frame;
 uniform int u_Bounces;
+uniform int u_Sky;
+uniform int u_HasGeometry;
+uniform int u_TriangleCount;
+uniform int u_EmitterCount;
+uniform float u_TotalPower;
 
 Ray ShootRay(vec2 screen) {
-    const float scale = tan(u_Camera.Fov * 0.5);
-
     const vec3 direction = normalize(
         u_Camera.Forward +
-        u_Camera.Right * (screen.x * u_Camera.Aspect * scale) +
-        u_Camera.Up * (screen.y * scale)
+        u_Camera.Right * (screen.x * u_Camera.Aspect * u_Camera.Scale) +
+        u_Camera.Up * (screen.y * u_Camera.Scale)
     );
 
-    return Ray(u_Camera.Position, direction, vec3(1.0));
+    return Ray(u_Camera.Position, direction);
 }
 
 const float Pi = 3.14159265;
@@ -135,6 +133,7 @@ struct HitInfo {
     vec3 Normal;
     Material Mat;
     uint Index;
+    uint Instance;
     bool IsSphere;
 };
 
@@ -170,6 +169,7 @@ float IntersectSphere(Ray ray, Sphere sphere) {
 }
 
 const uint SphereFlag = 0x80000000u;
+const uint SphereEmitter = 0xFFFFFFFFu;
 const int StackSize = 64;
 
 float IntersectBox(vec3 origin, vec3 invDirection, uint node, float closest) {
@@ -185,26 +185,79 @@ float IntersectBox(vec3 origin, vec3 invDirection, uint node, float closest) {
     return near <= far && near < closest ? near : MaxDistance;
 }
 
-void IntersectLeaf(Ray ray, Node leaf, inout HitInfo hit) {
-    const bool isSphere = (leaf.Count & SphereFlag) != 0u;
-    const uint end = leaf.First + (leaf.Count & ~SphereFlag);
+vec3 Inverse(vec3 direction) {
+    return 1.0 / mix(direction, vec3(1e-12), equal(direction, vec3(0.0)));
+}
 
-    for (uint i = leaf.First; i < end; ++i) {
-        const float t = isSphere ? IntersectSphere(ray, u_Spheres[i]) : IntersectTriangle(ray, u_Triangles[i]);
+bool Descend(vec3 origin, vec3 invDirection, float closest, inout uint index, inout uint stack[StackSize], inout float entry[StackSize], inout int size) {
+    uint near = u_Nodes[index].First;
+    uint far = near + 1u;
+    float nearDistance = IntersectBox(origin, invDirection, near, closest);
+    float farDistance = IntersectBox(origin, invDirection, far, closest);
 
-        if (t > Epsilon && t < hit.Distance) {
-            hit.Hit = true;
-            hit.Distance = t;
-            hit.Index = i;
-            hit.IsSphere = isSphere;
+    if (farDistance < nearDistance) {
+        const uint tempIndex = near; near = far; far = tempIndex;
+        const float tempDistance = nearDistance; nearDistance = farDistance; farDistance = tempDistance;
+    }
+
+    if (nearDistance >= MaxDistance) return false;
+
+    if (farDistance < MaxDistance) {
+        stack[size] = far;
+        entry[size] = farDistance;
+        ++size;
+    }
+
+    index = near;
+    return true;
+}
+
+void TraverseModel(Ray ray, uint instance, inout HitInfo hit, bool anyHit) {
+    const vec3 invDirection = Inverse(ray.Direction);
+    uint index = u_Instances[instance].Root;
+
+    if (IntersectBox(ray.Origin, invDirection, index, hit.Distance) == MaxDistance) return;
+
+    uint stack[StackSize];
+    float entry[StackSize];
+    int size = 0;
+
+    while (true) {
+        const Node node = u_Nodes[index];
+
+        if (node.Count == 0u) {
+            if (Descend(ray.Origin, invDirection, hit.Distance, index, stack, entry, size)) continue;
         }
+
+        else {
+            for (uint i = node.First; i < node.First + node.Count; ++i) {
+                const float t = IntersectTriangle(ray, u_Triangles[i]);
+
+                if (t > Epsilon && t < hit.Distance) {
+                    hit.Hit = true;
+                    hit.Distance = t;
+                    hit.Index = i;
+                    hit.Instance = instance;
+                    hit.IsSphere = false;
+                }
+            }
+
+            if (anyHit && hit.Hit) return;
+        }
+
+        do {
+            if (size == 0) return;
+            --size;
+        } while (entry[size] >= hit.Distance);
+
+        index = stack[size];
     }
 }
 
 void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
-    if (u_Nodes.length() == 0) return;
+    if (u_HasGeometry == 0) return;
 
-    const vec3 invDirection = 1.0 / mix(ray.Direction, vec3(1e-12), equal(ray.Direction, vec3(0.0)));
+    const vec3 invDirection = Inverse(ray.Direction);
 
     if (IntersectBox(ray.Origin, invDirection, 0u, hit.Distance) == MaxDistance) return;
 
@@ -217,31 +270,33 @@ void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
         const Node node = u_Nodes[index];
 
         if (node.Count == 0u) {
-            uint near = node.First;
-            uint far = node.First + 1u;
-            float nearDistance = IntersectBox(ray.Origin, invDirection, near, hit.Distance);
-            float farDistance = IntersectBox(ray.Origin, invDirection, far, hit.Distance);
-
-            if (farDistance < nearDistance) {
-                const uint tempIndex = near; near = far; far = tempIndex;
-                const float tempDistance = nearDistance; nearDistance = farDistance; farDistance = tempDistance;
-            }
-
-            if (nearDistance < MaxDistance) {
-                if (farDistance < MaxDistance) {
-                    stack[size] = far;
-                    entry[size] = farDistance;
-                    ++size;
-                }
-
-                index = near;
-                continue;
-            }
+            if (Descend(ray.Origin, invDirection, hit.Distance, index, stack, entry, size)) continue;
         }
 
         else {
-            IntersectLeaf(ray, node, hit);
-            if (anyHit && hit.Hit) return;
+            const bool isSphere = (node.Count & SphereFlag) != 0u;
+            const uint end = node.First + (node.Count & ~SphereFlag);
+
+            for (uint i = node.First; i < end; ++i) {
+                if (isSphere) {
+                    const float t = IntersectSphere(ray, u_Spheres[i]);
+
+                    if (t > Epsilon && t < hit.Distance) {
+                        hit.Hit = true;
+                        hit.Distance = t;
+                        hit.Index = i;
+                        hit.IsSphere = true;
+                    }
+                }
+
+                else {
+                    const mat4 toLocal = u_Instances[i].ToLocal;
+                    const Ray local = Ray((toLocal * vec4(ray.Origin, 1.0)).xyz, mat3(toLocal) * ray.Direction);
+                    TraverseModel(local, i, hit, anyHit);
+                }
+
+                if (anyHit && hit.Hit) return;
+            }
         }
 
         do {
@@ -251,6 +306,10 @@ void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
 
         index = stack[size];
     }
+}
+
+vec3 WorldNormal(uint instance, vec3 normal) {
+    return normalize(transpose(mat3(u_Instances[instance].ToLocal)) * normal);
 }
 
 HitInfo Intersect(Ray ray) {
@@ -266,12 +325,13 @@ HitInfo Intersect(Ray ray) {
         if (hit.IsSphere) {
             const Sphere sphere = u_Spheres[hit.Index];
             hit.Normal = (hit.Point - sphere.Origin) / sphere.Radius;
-            hit.Mat = u_Materials[uint(u_Triangles.length()) + hit.Index];
+            hit.Mat = u_Materials[uint(u_TriangleCount) + hit.Index];
         }
 
         else {
             const Triangle tri = u_Triangles[hit.Index];
-            hit.Normal = normalize(cross(tri.Edge1, tri.Edge2));
+
+            hit.Normal = WorldNormal(hit.Instance, cross(tri.Edge1, tri.Edge2));
             hit.Mat = u_Materials[hit.Index];
         }
 
@@ -282,6 +342,8 @@ HitInfo Intersect(Ray ray) {
 }
 
 vec3 SkyColor(vec3 direction) {
+    if (u_Sky == 0) return vec3(0.0);
+
     const float t = 0.5 * (direction.y + 1.0);
     return mix(vec3(1.0), vec3(0.5, 0.7, 1.0), t);
 }
@@ -298,19 +360,22 @@ float ConeSize(vec3 point, Sphere sphere) {
     return sin2 / (1.0 + sqrt(1.0 - sin2));
 }
 
-float SphereLightPdf(vec3 point, Sphere sphere, float chance) {
+float PowerDensity(Material material) {
+    return material.Emission * dot(material.Color, vec3(0.2126, 0.7152, 0.0722)) / u_TotalPower;
+}
+
+float SphereLightPdf(vec3 point, Sphere sphere, Material material) {
     const float cone = ConeSize(point, sphere);
+    const float chance = PowerDensity(material) * 4.0 * Pi * sphere.Radius * sphere.Radius;
     return cone > 0.0 ? chance / (2.0 * Pi * cone) : 0.0;
 }
 
-float TriangleLightPdf(Triangle tri, vec3 direction, float distance, float chance) {
-    const vec3 normal = cross(tri.Edge1, tri.Edge2);
-    const float projected = 0.5 * abs(dot(normal, direction));
-    return chance * distance * distance / max(projected, 1e-8);
+float TriangleLightPdf(vec3 normal, vec3 direction, float distance, Material material) {
+    return 2.0 * PowerDensity(material) * distance * distance / max(abs(dot(normal, direction)), 1e-8);
 }
 
 vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
-    const int count = u_Emitters.length();
+    const int count = u_EmitterCount;
     if (count == 0) return vec3(0.0);
 
     // binary search the cumulative power
@@ -323,11 +388,12 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
         else high = middle;
     }
 
-    const bool isSphere = (u_Emitters[low].Index & SphereFlag) != 0u;
-    const uint index = u_Emitters[low].Index & ~SphereFlag;
-    const Material material = u_Materials[isSphere ? uint(u_Triangles.length()) + index : index];
+    const uint instance = u_Emitters[low].Instance;
+    const bool isSphere = instance == SphereEmitter;
+    const uint index = u_Emitters[low].Index;
+    const Material material = u_Materials[isSphere ? uint(u_TriangleCount) + index : index];
 
-    Ray shadow = Ray(origin, vec3(0.0), vec3(1.0));
+    Ray shadow = Ray(origin, vec3(0.0));
     float distance, lightPdf;
 
     if (isSphere) {
@@ -346,7 +412,7 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
 
         shadow.Direction = (u * cos(phi) + v * sin(phi)) * sinTheta + w * cosTheta;
         distance = IntersectSphere(shadow, sphere);
-        lightPdf = SphereLightPdf(origin, sphere, material.LightChance);
+        lightPdf = SphereLightPdf(origin, sphere, material);
     }
 
     else {
@@ -354,13 +420,14 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
 
         const float root = sqrt(RandomFloat(seed));
         const float v = RandomFloat(seed) * root;
-        const vec3 offset = tri.A + tri.Edge1 * (1.0 - root) + tri.Edge2 * v - origin;
+        const vec3 point = tri.A + tri.Edge1 * (1.0 - root) + tri.Edge2 * v;
+        const vec3 offset = (u_Instances[instance].ToWorld * vec4(point, 1.0)).xyz - origin;
 
         distance = length(offset);
         if (distance <= Epsilon) return vec3(0.0);
 
         shadow.Direction = offset / distance;
-        lightPdf = TriangleLightPdf(tri, shadow.Direction, distance, material.LightChance);
+        lightPdf = TriangleLightPdf(WorldNormal(instance, cross(tri.Edge1, tri.Edge2)), shadow.Direction, distance, material);
     }
 
     const float cosine = dot(normal, shadow.Direction);
@@ -415,14 +482,21 @@ vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
         if (hit.Mat.Emission > 0.0) {
             float weight = 1.0;
 
-            if (bsdfPdf > 0.0 && hit.Mat.LightChance > 0.0) {
+            if (bsdfPdf > 0.0 && PowerDensity(hit.Mat) > 0.0) {
                 const float lightPdf = hit.IsSphere
-                    ? SphereLightPdf(origin, u_Spheres[hit.Index], hit.Mat.LightChance)
-                    : TriangleLightPdf(u_Triangles[hit.Index], direction, hit.Distance, hit.Mat.LightChance);
+                    ? SphereLightPdf(origin, u_Spheres[hit.Index], hit.Mat)
+                    : TriangleLightPdf(hit.Normal, direction, hit.Distance, hit.Mat);
                 weight = PowerHeuristic(bsdfPdf, lightPdf);
             }
 
             light += throughput * hit.Mat.Emission * weight;
+        }
+
+        if (bounce >= 1) {
+            const float survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.1, 1.0);
+            if (RandomFloat(seed) >= survive) break;
+
+            throughput /= survive;
         }
     }
 
@@ -436,20 +510,19 @@ void main() {
 
     const HitInfo primary = Intersect(cameraRay);
 
-    if (!primary.Hit) {
-        u_Surfaces[index] = Surface(vec3(0.0), -1.0, vec3(0.0), 0.0, vec3(1.0));
-        u_Lighting[index] = vec4(SkyColor(cameraRay.Direction), 1.0);
-        return;
+    vec3 color;
+
+    if (primary.Hit) {
+        uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
+
+        color = primary.Mat.Color * TracePath(cameraRay, primary, seed);
+        if (u_Frame > 0) color = mix(u_Accumulation[index].rgb, color, 1.0 / float(u_Frame + 1));
     }
 
-    uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
-    vec3 light = TracePath(cameraRay, primary, seed);
+    else {
+        color = SkyColor(cameraRay.Direction);
+    }
 
-    if (u_Frame > 0) light = mix(u_Accumulation[index].rgb, light, 1.0 / float(u_Frame + 1));
-    u_Accumulation[index] = vec4(light, 1.0);
-
-    const float filterAmount = primary.Mat.Emission > 0.0 ? 0.0 : primary.Mat.Roughness;
-
-    u_Surfaces[index] = Surface(primary.Point, primary.Distance, primary.Normal, filterAmount, primary.Mat.Color);
-    u_Lighting[index] = vec4(light, 1.0);
+    u_Accumulation[index] = vec4(color, 1.0);
+    FragColor = vec4(color, 1.0);
 }

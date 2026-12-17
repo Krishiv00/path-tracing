@@ -2,6 +2,8 @@
 #include <cmath>
 #include <optional>
 
+#include <glm/gtc/matrix_transform.hpp>
+
 #include "Gizmo.hpp"
 
 static const gl::Vector3f Axes[3]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
@@ -63,20 +65,6 @@ static float GizmoLength(const gl::Camera3D& camera, gl::Vector3f center) {
     return 0.15f * std::sqrt((center - camera.GetPosition()).LengthSquared());
 }
 
-static float HitTriangle(gl::Vector3f origin, gl::Vector3f direction, const Triangle& tri) {
-    const gl::Vector3f edge1 = tri.B - tri.A, edge2 = tri.C - tri.A;
-    const gl::Vector3f p = direction.Cross(edge2);
-    const float det = Dot(edge1, p);
-    if (std::abs(det) < 1e-8f) return -1.f;
-
-    const gl::Vector3f s = origin - tri.A;
-    const float u = Dot(s, p) / det;
-    const gl::Vector3f q = s.Cross(edge1);
-    const float v = Dot(direction, q) / det;
-
-    return u < 0.f || v < 0.f || u + v > 1.f ? -1.f : Dot(edge2, q) / det;
-}
-
 static int Count(const Scene& scene) {
     return static_cast<int>(scene.Spheres.size() + scene.Models.size());
 }
@@ -112,8 +100,33 @@ bool Gizmo::Load() {
     return true;
 }
 
+bool Gizmo::valid(const Scene& scene) const {
+    return m_Selected >= 0 && m_Selected < Count(scene);
+}
+
 void Gizmo::Cycle(const Scene& scene) {
+    if (Count(scene) == 0) return;
+
     m_Selected = (m_Selected + 1) % Count(scene);
+}
+
+void Gizmo::SelectLast(const Scene& scene) {
+    m_Selected = Count(scene) - 1;
+    m_Axis = -1;
+}
+
+bool Gizmo::Delete(Scene& scene) {
+    if (!valid(scene)) return false;
+
+    const int spheres = static_cast<int>(scene.Spheres.size());
+
+    if (m_Selected < spheres) scene.Spheres.erase(scene.Spheres.begin() + (spheres - 1 - m_Selected));
+    else scene.Models.erase(scene.Models.begin() + (m_Selected - spheres));
+
+    m_Selected = -1;
+    m_Axis = -1;
+
+    return true;
 }
 
 bool Gizmo::handles(const Scene& scene) const {
@@ -121,7 +134,7 @@ bool Gizmo::handles(const Scene& scene) const {
 }
 
 bool Gizmo::Center(const Scene& scene, gl::Vector3f& center) const {
-    if (m_Selected < 0) return false;
+    if (!valid(scene)) return false;
 
     gl::Vector3f min, max;
     bounds(scene, min, max);
@@ -131,6 +144,8 @@ bool Gizmo::Center(const Scene& scene, gl::Vector3f& center) const {
 }
 
 void Gizmo::bounds(const Scene& scene, gl::Vector3f& min, gl::Vector3f& max) const {
+    min = max = gl::Vector3f();
+
     const int spheres = static_cast<int>(scene.Spheres.size());
 
     if (m_Selected < spheres) {
@@ -142,15 +157,7 @@ void Gizmo::bounds(const Scene& scene, gl::Vector3f& min, gl::Vector3f& max) con
         return;
     }
 
-    const auto& triangles = scene.Models[m_Selected - spheres].Triangles;
-    min = max = triangles.front().A;
-
-    for (const auto& tri : triangles) {
-        for (const gl::Vector3f p : {tri.A, tri.B, tri.C}) {
-            min = {std::min(min.x, p.x), std::min(min.y, p.y), std::min(min.z, p.z)};
-            max = {std::max(max.x, p.x), std::max(max.y, p.y), std::max(max.z, p.z)};
-        }
-    }
+    scene.Models[m_Selected - spheres].Bounds(min, max);
 }
 
 float Gizmo::HalfThickness(const Scene& scene) const {
@@ -162,15 +169,9 @@ float Gizmo::HalfThickness(const Scene& scene) const {
 }
 
 float Gizmo::ringRadius(const Scene& scene, gl::Vector3f center) const {
-    float farthest = 0.f;
+    const Model& model = scene.Models[m_Selected - static_cast<int>(scene.Spheres.size())];
 
-    for (const auto& tri : scene.Models[m_Selected - static_cast<int>(scene.Spheres.size())].Triangles) {
-        for (const gl::Vector3f p : {tri.A, tri.B, tri.C}) {
-            farthest = std::max(farthest, (p - center).LengthSquared());
-        }
-    }
-
-    return std::max(std::sqrt(farthest) * 1.05f, 0.1f);
+    return std::max(model.Radius(center) * 1.05f, 0.1f);
 }
 
 int Gizmo::pickAxis(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse, gl::Vector3f center) const {
@@ -214,7 +215,7 @@ void Gizmo::Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f s
     const gl::Vector3f direction = MouseRay(camera, screen, mouse);
 
     // the handles are on top
-    if (m_Selected >= 0 && handles(scene)) {
+    if (valid(scene) && handles(scene)) {
         gl::Vector3f min, max;
         bounds(scene, min, max);
         const gl::Vector3f center = (min + max) * 0.5f;
@@ -255,18 +256,16 @@ void Gizmo::Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f s
     }
 
     for (int i = 0; i < static_cast<int>(scene.Models.size()); ++i) {
-        for (const auto& tri : scene.Models[i].Triangles) {
-            const float t = HitTriangle(origin, direction, tri);
-            if (t > 0.f && t < closest) {
-                closest = t;
-                m_Selected = spheres + i;
-            }
-        }
+        const glm::mat4 toLocal = glm::inverse(scene.Models[i].Transform);
+        const gl::Vector3f localOrigin = TransformPoint(toLocal, origin);
+        const gl::Vector3f localDirection = TransformVector(toLocal, direction);
+
+        if (scene.Models[i].Raycast(localOrigin, localDirection, closest)) m_Selected = spheres + i;
     }
 }
 
 bool Gizmo::Move(Scene& scene, gl::Vector3f offset) {
-    if (m_Selected < 0 || offset.LengthSquared() < 1e-10f) return false;
+    if (!valid(scene) || offset.LengthSquared() < 1e-10f) return false;
 
     const int spheres = static_cast<int>(scene.Spheres.size());
 
@@ -275,11 +274,8 @@ bool Gizmo::Move(Scene& scene, gl::Vector3f offset) {
     }
 
     else {
-        for (auto& tri : scene.Models[m_Selected - spheres].Triangles) {
-            tri.A += offset;
-            tri.B += offset;
-            tri.C += offset;
-        }
+        Model& model = scene.Models[m_Selected - spheres];
+        model.Transform = glm::translate(glm::mat4(1.f), glm::vec3(offset.x, offset.y, offset.z)) * model.Transform;
     }
 
     return true;
@@ -289,19 +285,14 @@ bool Gizmo::rotate(Scene& scene, float angle) {
     const int spheres = static_cast<int>(scene.Spheres.size());
     if (m_Selected < spheres || std::abs(angle) < 1e-6f) return false;
 
-    const gl::Vector3f axis = Axes[m_Axis];
-    const float c = std::cos(angle), s = std::sin(angle);
+    const glm::vec3 axis(Axes[m_Axis].x, Axes[m_Axis].y, Axes[m_Axis].z);
+    const glm::vec3 pivot(m_Pivot.x, m_Pivot.y, m_Pivot.z);
 
-    auto turn = [&](gl::Vector3f& p) {
-        const gl::Vector3f v = p - m_Pivot;
-        p = m_Pivot + v * c + axis.Cross(v) * s + axis * (Dot(axis, v) * (1.f - c));
-        };
-
-    for (auto& tri : scene.Models[m_Selected - spheres].Triangles) {
-        turn(tri.A);
-        turn(tri.B);
-        turn(tri.C);
-    }
+    Model& model = scene.Models[m_Selected - spheres];
+    model.Transform = glm::translate(glm::mat4(1.f), pivot)
+        * glm::rotate(glm::mat4(1.f), angle, axis)
+        * glm::translate(glm::mat4(1.f), -pivot)
+        * model.Transform;
 
     return true;
 }
@@ -334,21 +325,19 @@ bool Gizmo::scale(Scene& scene, float delta) {
 
     const float anchor = symmetric ? (low + high) * 0.5f : m_Sign > 0 ? low : high;
 
-    auto stretch = [&](gl::Vector3f& p) {
-        p += axis * ((Dot(p, axis) - anchor) * (factor - 1.f));
-        };
+    const glm::vec3 direction(axis.x, axis.y, axis.z);
+    glm::mat4 stretch(1.f);
+    stretch[m_Axis][m_Axis] = factor;
+    stretch[3] = glm::vec4(direction * (anchor * (1.f - factor)), 1.f);
 
-    for (auto& tri : scene.Models[m_Selected - spheres].Triangles) {
-        stretch(tri.A);
-        stretch(tri.B);
-        stretch(tri.C);
-    }
+    Model& model = scene.Models[m_Selected - spheres];
+    model.Transform = stretch * model.Transform;
 
     return true;
 }
 
 bool Gizmo::Drag(Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse) {
-    if (m_Axis < 0 || m_Selected < 0) return false;
+    if (m_Axis < 0 || !valid(scene)) return false;
 
     const gl::Vector3f origin = camera.GetPosition();
     const gl::Vector3f direction = MouseRay(camera, screen, mouse);
@@ -381,7 +370,7 @@ bool Gizmo::Drag(Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, 
 }
 
 void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse) {
-    if (m_Selected < 0) return;
+    if (!valid(scene)) return;
 
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);

@@ -38,6 +38,7 @@ private:
     float m_MinZoomDistance = 0.3f;
 
     std::unique_ptr<Renderer> m_Renderer;
+    bool m_Sky = true;
 
 public:
     Application();

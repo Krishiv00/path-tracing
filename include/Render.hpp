@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include <vector>
+
 #include "Scene.hpp"
 
 #include "GLIM/Graphics.hpp"
@@ -10,9 +13,18 @@ protected:
     gl::Shader m_Shader;
     gl::VertexArray m_Vertices;
 
+    bool m_SkyEnabled = true;
+
 public:
+    virtual ~Renderer() = default;
+
+    virtual void SetSky(bool enabled) {
+        m_SkyEnabled = enabled;
+    }
+
     virtual bool LoadScene(const Scene& scene) = 0;
     virtual void UpdateScene(const Scene& scene) = 0;
+    virtual void UpdateTransforms(const Scene& scene) = 0;
     virtual void Render(const gl::Camera3D camera) = 0;
 };
 
@@ -21,15 +33,21 @@ private:
     gl::Shader m_SphereShader;
     gl::VertexArray m_Spheres;
 
+    std::vector<gl::VertexArray> m_Models;
+    std::vector<std::uint32_t> m_ModelIds;
+    std::vector<glm::mat4> m_Transforms;
+    std::vector<glm::mat4> m_NormalMatrices;
+
     gl::Shader m_SkyShader;
     gl::VertexArray m_Sky;
 
-    gl::SSBO m_LightBuffer{8};
+    gl::SSBO m_LightBuffer{0};
     int m_LightCount = 0;
 
 public:
     virtual bool LoadScene(const Scene& scene) override;
     virtual void UpdateScene(const Scene& scene) override;
+    virtual void UpdateTransforms(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
 };
 
@@ -41,14 +59,18 @@ private:
     gl::SSBO m_SphereBuffer{1};
     gl::SSBO m_NodeBuffer{2};
     gl::SSBO m_MaterialBuffer{3};
-    gl::SSBO m_EmitterBuffer{9};
+    gl::SSBO m_EmitterBuffer{5};
+    gl::SSBO m_InstanceBuffer{6};
 
-    gl::ComputeShader m_DenoiseShader;
+    std::vector<std::uint32_t> m_Roots;
+    std::size_t m_TriangleCount = 0;
+    std::size_t m_EmitterCount = 0;
+    bool m_HasGeometry = false;
+    float m_TotalPower = 0.f;
+
     gl::Shader m_PresentShader;
 
-    gl::SSBO m_SurfaceBuffer{4};
-    gl::SSBO m_LightingBuffers[2]{5, 6};
-    gl::SSBO m_AccumulationBuffer{7};
+    gl::SSBO m_AccumulationBuffer{4};
 
     gl::Vector3f m_LastPosition, m_LastForward;
     float m_LastFov = 0.f;
@@ -56,14 +78,15 @@ private:
     int m_Frame = 0;
 
     int m_Width = 0, m_Height = 0;
-    bool m_Denoise = true;
 
 public:
-    void ToggleDenoiser() {
-        m_Denoise = !m_Denoise;
+    virtual void SetSky(bool enabled) override {
+        m_SkyEnabled = enabled;
+        m_StillClock.Restart();
     }
 
     virtual bool LoadScene(const Scene& scene) override;
     virtual void UpdateScene(const Scene& scene) override;
+    virtual void UpdateTransforms(const Scene& scene) override;
     virtual void Render(const gl::Camera3D camera) override;
 };

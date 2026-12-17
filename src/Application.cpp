@@ -47,11 +47,14 @@ Application::Application() {
             {{5, 2, 0}, 0.6f, {{1.f, 0.9f, 0.75f}, 10.f}}
         };
 
+        for (Model& model : m_Scene.Models) model.Build();
+
         m_Camera.SetPosition(gl::Vector3f(-1, 1.5f, 0));
         m_Camera.SetRotation(gl::Vector2f(0, -0.15f));
     }
 
     m_Renderer = std::make_unique<Rasterizer>();
+    m_Renderer->SetSky(m_Sky);
     m_Renderer->LoadScene(m_Scene);
     m_Gizmo.Load();
 }
@@ -74,6 +77,12 @@ void Application::HandleEvents() {
                 }
             }
 
+            else if (key->Scancode == gl::Keyboard::Scancode::Delete) {
+                if (!m_Window.IsMouseCaptured() && m_Gizmo.Delete(m_Scene)) {
+                    m_Renderer->UpdateScene(m_Scene);
+                }
+            }
+
             else if (key->Scancode == gl::Keyboard::Scancode::Tab) {
                 m_Window.SetMouseCaptured(!m_Window.IsMouseCaptured());
                 m_Gizmo.Release();
@@ -87,6 +96,7 @@ void Application::HandleEvents() {
             ) {
                 if (!dynamic_cast<Rasterizer*>(m_Renderer.get())) {
                     m_Renderer = std::make_unique<Rasterizer>();
+                    m_Renderer->SetSky(m_Sky);
                     m_Renderer->LoadScene(m_Scene);
                 }
             }
@@ -97,6 +107,7 @@ void Application::HandleEvents() {
             ) {
                 if (!dynamic_cast<PathTracer*>(m_Renderer.get())) {
                     m_Renderer = std::make_unique<PathTracer>();
+                    m_Renderer->SetSky(m_Sky);
                     m_Renderer->LoadScene(m_Scene);
                 }
             }
@@ -105,9 +116,8 @@ void Application::HandleEvents() {
                 key->Scancode == gl::Keyboard::Scancode::Num3 &&
                 key->ModControl
             ) {
-                if (auto* pathTracer = dynamic_cast<PathTracer*>(m_Renderer.get())) {
-                    pathTracer->ToggleDenoiser();
-                }
+                m_Sky = !m_Sky;
+                m_Renderer->SetSky(m_Sky);
             }
 
             else if (key->Scancode == gl::Keyboard::Scancode::Num1) {
@@ -118,7 +128,7 @@ void Application::HandleEvents() {
                 m_Gizmo.SetTool(Tool::Rotate);
             }
 
-            else if (key->Scancode == gl::Keyboard::Scancode::Num3 && !key->ModControl) {
+            else if (key->Scancode == gl::Keyboard::Scancode::Num3) {
                 m_Gizmo.SetTool(Tool::Scale);
             }
         }
@@ -128,21 +138,21 @@ void Application::HandleEvents() {
 
             m_Mouse = gl::Vector2f(static_cast<float>(moved->Position.x), static_cast<float>(moved->Position.y));
 
-            if (m_Window.IsMouseCaptured()) {
+            if (m_Orbiting) {
+                m_PendingYaw += static_cast<float>(moved->Delta.x) * sensitivity;
+                m_PendingPitch += static_cast<float>(-moved->Delta.y) * sensitivity;
+            }
+
+            else if (m_Window.IsMouseCaptured()) {
                 m_Camera.Rotate(gl::Vector2f(
                     static_cast<float>(moved->Delta.x) * sensitivity,
                     static_cast<float>(-moved->Delta.y) * sensitivity
                 ));
             }
-
-            else if (m_Orbiting) {
-                m_PendingYaw += static_cast<float>(moved->Delta.x) * sensitivity;
-                m_PendingPitch += static_cast<float>(-moved->Delta.y) * sensitivity;
-            }
         }
 
         else if (const auto* wheel = event->GetIf<gl::Event::MouseWheelScrolled>()) {
-            if (m_Window.IsMouseCaptured()) {
+            if (m_Window.IsMouseCaptured() && !m_Orbiting) {
                 m_Camera.Move(m_Camera.GetForward() * (wheel->Delta.y * 0.5f));
             }
 
@@ -171,17 +181,70 @@ void Application::HandleEvents() {
                     m_OrbitPivot = cameraPivot();
 
                     m_Orbiting = true;
+                    m_Window.SetMouseCaptured(true);
                 }
             }
         }
 
         else if (const auto* released = event->GetIf<gl::Event::MouseButtonReleased>()) {
             if (released->Button == gl::Mouse::Button::Left) m_Gizmo.Release();
-            if (released->Button == gl::Mouse::Button::Right) m_Orbiting = false;
+
+            if (released->Button == gl::Mouse::Button::Right && m_Orbiting) {
+                m_Orbiting = false;
+                m_Window.SetMouseCaptured(false);
+            }
+        }
+
+        else if (event->GetIf<gl::Event::FocusLost>()) {
+            m_Window.SetFramerateLimit(30);
+        }
+
+        else if (event->GetIf<gl::Event::FocusGained>()) {
+            m_Window.SetFramerateLimit(0);
         }
 
         else if (const auto* resized = event->GetIf<gl::Event::Resized>()) {
-            m_Camera.SetAspect(m_Window.GetAspect());
+            if (resized->Size.y > 0) {
+                m_Camera.SetAspect(m_Window.GetAspect());
+            }
+        }
+
+        else if (const auto* dropped = event->GetIf<gl::Event::Dropped>()) {
+            constexpr float DropDistance = 4.f, DropSize = 2.f, DropGap = 2.5f;
+            constexpr float FloorHeight = -1.f;
+
+            gl::Vector3f forward = m_Camera.GetForward();
+            forward.y = 0.f;
+            forward = forward.LengthSquared() > 1e-4f ? forward.Normalize() : gl::Vector3f(1.f, 0.f, 0.f);
+
+            const gl::Vector3f right = m_Camera.GetRight();
+            const float count = static_cast<float>(dropped->Files.size());
+
+            float slot = 0.f;
+            bool added = false;
+
+            m_Window.SetMetadata("Loading...");
+
+            for (const auto& file : dropped->Files) {
+                Model model;
+                if (!LoadModel(file, model)) continue;
+
+                gl::Vector3f anchor = m_Camera.GetPosition() + forward * DropDistance + right * ((slot - (count - 1.f) * 0.5f) * DropGap);
+                anchor.y = FloorHeight;
+
+                FitModel(model, anchor, DropSize);
+                model.Build();
+                m_Scene.Models.push_back(std::move(model));
+
+                ++slot;
+                added = true;
+            }
+
+            if (added) {
+                m_Gizmo.SelectLast(m_Scene);
+                m_Renderer->UpdateScene(m_Scene);
+                focusSelection();
+            }
         }
     }
 }
@@ -322,7 +385,7 @@ void Application::handleObjectMovement(float deltaTime) {
     const bool moved = m_Gizmo.Move(m_Scene, offset);
     const bool dragged = m_Gizmo.Drag(m_Scene, m_Camera, screen, m_Mouse);
 
-    if (moved || dragged) m_Renderer->UpdateScene(m_Scene);
+    if (moved || dragged) m_Renderer->UpdateTransforms(m_Scene);
 }
 
 void Application::Update() {
@@ -343,7 +406,7 @@ void Application::Render() {
 
     m_Renderer->Render(m_Camera);
 
-    if (!m_Window.IsMouseCaptured()) {
+    if (!m_Window.IsMouseCaptured() || m_Orbiting) {
         const auto size = m_Window.GetSize();
         m_Gizmo.Draw(m_Scene, m_Camera, gl::Vector2f(static_cast<float>(size.x), static_cast<float>(size.y)), m_Mouse);
     }
