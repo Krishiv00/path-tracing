@@ -12,45 +12,66 @@ Application::Application() {
     m_Window.SetMouseCaptured(true);
     m_Window.Maximize();
 
-    m_Camera.SetFov(gl::Degrees(70.f));
+    m_Camera.SetFov(gl::Degrees(60.f));
     m_Camera.SetAspect(m_Window.GetAspect());
 
     // --- load scene ---
     {
-        auto quad = [](Model& m, gl::Vector3f a, gl::Vector3f b, gl::Vector3f c, gl::Vector3f d, Material material) {
-            m.Triangles.push_back({a, b, c, material});
-            m.Triangles.push_back({a, c, d, material});
+        auto quad = [](
+            Model& model,
+            gl::Vector3f a, gl::Vector3f b,
+            gl::Vector3f c, gl::Vector3f d,
+            Material material
+        ) {
+            model.Triangles.push_back({a, b, c, material});
+            model.Triangles.push_back({a, c, d, material});
             };
 
-        {
-            Model& floor = m_Scene.Models.emplace_back();
-            quad(floor, {0, -1, -6}, {0, -1, 6}, {12, -1, 6}, {12, -1, -6}, {{0.7f, 0.7f, 0.68f}});
-        }
+        auto box = [&quad](Model& model,
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            Material material
+        ) {
+            quad(model, {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, material);
+            quad(model, {x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, material);
+            quad(model, {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, material);
+            quad(model, {x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, material);
+            quad(model, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, material);
+            quad(model, {x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, material);
+            };
 
-        {
-            Model& cube = m_Scene.Models.emplace_back();
+        constexpr float Floor = -1.2f;
+        m_Scene.Models.reserve(m_Scene.Models.size() + 3);
 
-            const float x0 = 6.5f, x1 = 8, y0 = -1, y1 = 0.5f, z0 = -0.5f, z1 = 1;
-            const gl::Vector3f color{0.95f, 0.65f, 0.15f};
+        Model& room = m_Scene.Models.emplace_back();
+        Model& platform = m_Scene.Models.emplace_back();
+        Model& cube = m_Scene.Models.emplace_back();
 
-            quad(cube, {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}, {color});
-            quad(cube, {x1, y0, z1}, {x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {color});
-            quad(cube, {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {color});
-            quad(cube, {x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {color});
-            quad(cube, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0}, {x0, y1, z0}, {color});
-            quad(cube, {x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, {color});
-        }
+        const Material floorMat{{0.66f, 0.64f, 0.59f}};
+        const Material backWallMat{{0.72f, 0.69f, 0.62f}};
+        const Material warmWallMat{{0.62f, 0.31f, 0.23f}};
+        const Material coolWallMat{{0.25f, 0.40f, 0.52f}};
+        const Material platformMat{{0.72f, 0.72f, 0.69f}};
 
-        m_Scene.Spheres = {
-            {{6, 0, -2.2f}, 1.f, {{0.9f, 0.9f, 0.92f}, 0.f, 0.f}},
-            {{5, -0.4f, 2}, 0.6f, {{0.9f, 0.15f, 0.15f}, 0.f, 0.5f}},
-            {{5, 2, 0}, 0.6f, {{1.f, 0.9f, 0.75f}, 10.f}}
-        };
+        // floor
+        quad(room, {1.5f, Floor, -3.1f}, {1.5f, Floor, 3.1f}, {6.5f, Floor, 3.1f}, {6.5f, Floor, -3.1f}, floorMat);
+        quad(room, {6.5f, Floor, -3.1f}, {6.5f, Floor, 3.1f}, {6.5f, 3.0f, 3.1f}, {6.5f, 3.0f, -3.1f}, backWallMat);
+        quad(room, {1.5f, Floor, -3.1f}, {6.5f, Floor, -3.1f}, {6.5f, 3.0f, -3.1f}, {1.5f, 3.0f, -3.1f}, warmWallMat);
+        quad(room, {6.5f, Floor, 3.1f}, {1.5f, Floor, 3.1f}, {1.5f, 3.0f, 3.1f}, {6.5f, 3.0f, 3.1f}, coolWallMat);
 
-        for (Model& model : m_Scene.Models) model.Build();
+        // platform
+        box(platform, 3.85f, Floor, -1.95f, 5.55f, -0.95f, 1.95f, platformMat);
 
-        m_Camera.SetPosition(gl::Vector3f(-1, 1.5f, 0));
-        m_Camera.SetRotation(gl::Radians(0.f), gl::Radians(-0.15f));
+        const Material areaLight{{1.0f, 0.91f, 0.78f}, 10.0f};
+        quad(room, {3.35f, 2.75f, -1.45f}, {5.55f, 2.75f, -1.45f}, {5.55f, 2.75f, 1.45f}, {3.35f, 2.75f, 1.45f}, areaLight);
+
+        room.Build();
+        platform.Build();
+        cube.Build();
+        m_Sky = false;
+
+        m_Camera.SetPosition(gl::Vector3f(0.05f, 0.85f, 0.0f));
+        m_Camera.SetRotation(gl::Radians(0.0f), gl::Radians(-0.16f));
     }
 
     m_Renderer = std::make_unique<Rasterizer>();
