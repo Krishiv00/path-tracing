@@ -28,8 +28,8 @@ private:
     bool m_Orbiting = false;
     gl::Vector3f m_OrbitPivot;
 
-    float m_PendingYaw = 0.f;
-    float m_PendingPitch = 0.f;
+    gl::Angle m_PendingYaw;
+    gl::Angle m_PendingPitch;
     float m_PendingZoom = 0.f;
     gl::Vector3f m_ZoomTarget;
     gl::Vector3f m_Velocity;

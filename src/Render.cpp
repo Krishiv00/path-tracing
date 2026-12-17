@@ -465,7 +465,7 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_Shader.SetUniform<gl::Vector3f>("u_Camera.Right", camera.GetRight());
     m_Shader.SetUniform<gl::Vector3f>("u_Camera.Up", camera.GetUp());
     m_Shader.SetUniform<float>("u_Camera.Aspect", camera.GetAspect());
-    m_Shader.SetUniform<float>("u_Camera.Scale", std::tan(camera.GetFov() * 0.5f));
+    m_Shader.SetUniform<float>("u_Camera.Scale", std::tan(camera.GetFov().AsRadians() * 0.5f));
 
     m_Shader.SetUniform<int>("u_Frame", m_Frame);
     m_Shader.SetUniform<int>("u_Bounces", moving ? MovingBounces : StillBounces);

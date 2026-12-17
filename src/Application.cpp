@@ -12,7 +12,7 @@ Application::Application() {
     m_Window.SetMouseCaptured(true);
     m_Window.Maximize();
 
-    m_Camera.SetFov(70);
+    m_Camera.SetFov(gl::Degrees(70.f));
     m_Camera.SetAspect(m_Window.GetAspect());
 
     // --- load scene ---
@@ -50,7 +50,7 @@ Application::Application() {
         for (Model& model : m_Scene.Models) model.Build();
 
         m_Camera.SetPosition(gl::Vector3f(-1, 1.5f, 0));
-        m_Camera.SetRotation(gl::Vector2f(0, -0.15f));
+        m_Camera.SetRotation(gl::Radians(0.f), gl::Radians(-0.15f));
     }
 
     m_Renderer = std::make_unique<Rasterizer>();
@@ -134,20 +134,20 @@ void Application::HandleEvents() {
         }
 
         else if (const auto* moved = event->GetIf<gl::Event::MouseMoved>()) {
-            constexpr float sensitivity = 0.0025f; // radians per pixel
+            constexpr gl::Angle sensitivity = gl::Radians(0.0025f); // per pixel
 
             m_Mouse = gl::Vector2f(static_cast<float>(moved->Position.x), static_cast<float>(moved->Position.y));
 
             if (m_Orbiting) {
-                m_PendingYaw += static_cast<float>(moved->Delta.x) * sensitivity;
-                m_PendingPitch += static_cast<float>(-moved->Delta.y) * sensitivity;
+                m_PendingYaw += sensitivity * static_cast<float>(moved->Delta.x);
+                m_PendingPitch += sensitivity * static_cast<float>(-moved->Delta.y);
             }
 
             else if (m_Window.IsMouseCaptured()) {
-                m_Camera.Rotate(gl::Vector2f(
-                    static_cast<float>(moved->Delta.x) * sensitivity,
-                    static_cast<float>(-moved->Delta.y) * sensitivity
-                ));
+                m_Camera.Rotate(
+                    sensitivity * static_cast<float>(moved->Delta.x),
+                    sensitivity * static_cast<float>(-moved->Delta.y)
+                );
             }
         }
 
@@ -250,7 +250,8 @@ void Application::HandleEvents() {
 }
 
 void Application::stopCameraMotion() {
-    m_PendingYaw = m_PendingPitch = m_PendingZoom = 0.f;
+    m_PendingYaw = m_PendingPitch = gl::Angle();
+    m_PendingZoom = 0.f;
     m_PendingPan = gl::Vector3f();
 }
 
@@ -288,16 +289,16 @@ void Application::updateEditorCamera(float deltaTime) {
 
     auto share = [deltaTime](float response) { return 1.f - std::exp(-response * deltaTime); };
 
-    if (m_PendingYaw != 0.f || m_PendingPitch != 0.f) {
+    if (m_PendingYaw != gl::Angle() || m_PendingPitch != gl::Angle()) {
         float k = share(OrbitResponse);
-        if (std::hypot(m_PendingYaw, m_PendingPitch) < 5e-4f) k = 1.f;
+        if (std::hypot(m_PendingYaw.AsRadians(), m_PendingPitch.AsRadians()) < 5e-4f) k = 1.f;
 
         const gl::Vector3f offset = m_Camera.GetPosition() - m_OrbitPivot;
         const float r = offset.Dot(m_Camera.GetRight());
         const float u = offset.Dot(m_Camera.GetUp());
         const float f = offset.Dot(m_Camera.GetForward());
 
-        m_Camera.Rotate(gl::Vector2f(m_PendingYaw * k, m_PendingPitch * k));
+        m_Camera.Rotate(m_PendingYaw * k, m_PendingPitch * k);
         m_Camera.SetPosition(m_OrbitPivot + m_Camera.GetRight() * r + m_Camera.GetUp() * u + m_Camera.GetForward() * f);
 
         m_PendingYaw *= 1.f - k;

@@ -73,7 +73,7 @@ private:
     gl::SSBO m_AccumulationBuffer{4};
 
     gl::Vector3f m_LastPosition, m_LastForward;
-    float m_LastFov = 0.f;
+    gl::Angle m_LastFov;
     gl::Clock m_StillClock;
     int m_Frame = 0;
 
