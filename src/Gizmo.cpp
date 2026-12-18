@@ -12,6 +12,12 @@ constexpr float Pi = 3.14159265f;
 constexpr int RingSegments = 96;
 constexpr float MinSize = 0.05f;
 
+constexpr int UniformHandle = 6;
+constexpr float UniformPickRadius = 8.f;
+constexpr float UniformDrawSize = 7.f;
+constexpr float UniformLockDistance = 6.f;
+constexpr float UniformSensitivity = 0.005f;
+
 static float Dot(gl::Vector3f a, gl::Vector3f b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
@@ -113,6 +119,7 @@ void Gizmo::Cycle(const Scene& scene) {
 void Gizmo::SelectLast(const Scene& scene) {
     m_Selected = Count(scene) - 1;
     m_Axis = -1;
+    m_Uniform = false;
 }
 
 bool Gizmo::Delete(Scene& scene) {
@@ -125,6 +132,7 @@ bool Gizmo::Delete(Scene& scene) {
 
     m_Selected = -1;
     m_Axis = -1;
+    m_Uniform = false;
 
     return true;
 }
@@ -178,6 +186,10 @@ int Gizmo::pickAxis(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f
     const auto from = Project(camera, screen, center);
     if (!from) return -1;
 
+    if (m_Tool == Tool::Scale && std::abs(mouse.x - from->x) <= UniformPickRadius && std::abs(mouse.y - from->y) <= UniformPickRadius) {
+        return UniformHandle;
+    }
+
     const float length = m_Tool == Tool::Rotate ? ringRadius(scene, center) : GizmoLength(camera, center);
 
     int best = -1;
@@ -221,6 +233,14 @@ void Gizmo::Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f s
         const gl::Vector3f center = (min + max) * 0.5f;
 
         const int handle = pickAxis(scene, camera, screen, mouse, center);
+        if (handle == UniformHandle) {
+            m_Uniform = true;
+            m_Locked = false;
+            m_AnchorAxis = -1;
+            m_Press = m_Last = mouse;
+            return;
+        }
+
         if (handle >= 0) {
             const int axis = handle % 3;
             const auto start = m_Tool == Tool::Rotate
@@ -336,8 +356,93 @@ bool Gizmo::scale(Scene& scene, float delta) {
     return true;
 }
 
+bool Gizmo::scaleUniform(Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse) {
+    const int spheres = static_cast<int>(scene.Spheres.size());
+
+    gl::Vector3f min, max;
+    bounds(scene, min, max);
+
+    const gl::Vector3f center = (min + max) * 0.5f;
+
+    float dx = mouse.x - m_Last.x, dy = mouse.y - m_Last.y;
+    m_Last = mouse;
+
+    if (!m_Locked) {
+        const float px = mouse.x - m_Press.x, py = mouse.y - m_Press.y;
+        const float travelled = std::hypot(px, py);
+        if (travelled < UniformLockDistance) return false;
+
+        m_Direction = gl::Vector2f(px / travelled, py / travelled);
+        m_AnchorAxis = -1;
+
+        if (const auto from = Project(camera, screen, center)) {
+            const float length = GizmoLength(camera, center);
+            float strongest = 1e-3f;
+
+            for (int i = 0; i < 3; ++i) {
+                const auto to = Project(camera, screen, center + Axes[i] * length);
+                if (!to) continue;
+
+                const float score = (to->x - from->x) * m_Direction.x + (to->y - from->y) * m_Direction.y;
+                if (std::abs(score) > strongest) {
+                    strongest = std::abs(score);
+                    m_AnchorAxis = i;
+                    m_AnchorSign = score > 0.f ? 1 : -1;
+                }
+            }
+        }
+
+        m_Locked = true;
+
+        dx = px;
+        dy = py;
+    }
+
+    const float pixels = dx * m_Direction.x + dy * m_Direction.y;
+
+    const bool symmetric = gl::Keyboard::IsKeyPressed(gl::Keyboard::Scancode::LControl);
+
+    const gl::Vector3f size = max - min;
+    const float extent = std::max({size.x, size.y, size.z});
+    if (extent < 1e-4f) return false;
+
+    const float smallest = m_Selected < spheres ? 2.f * MinSize : MinSize;
+
+    float factor = std::exp(pixels * UniformSensitivity);
+    factor = extent > smallest ? std::max(factor, smallest / extent) : std::max(factor, 1.f);
+    if (std::abs(factor - 1.f) < 1e-6f) return false;
+
+    gl::Vector3f anchor = center;
+
+    if (!symmetric && m_AnchorAxis >= 0) {
+        const gl::Vector3f axis = Axes[m_AnchorAxis];
+        const float face = m_AnchorSign > 0 ? Dot(min, axis) : Dot(max, axis);
+
+        anchor = center + axis * (face - Dot(center, axis));
+    }
+
+    if (m_Selected < spheres) {
+        Sphere& sphere = scene.Spheres[spheres - 1 - m_Selected];
+
+        sphere.Origin = anchor + (sphere.Origin - anchor) * factor;
+        sphere.Radius *= factor;
+        return true;
+    }
+
+    glm::mat4 grow(1.f);
+    grow[0][0] = grow[1][1] = grow[2][2] = factor;
+    grow[3] = glm::vec4(anchor.x * (1.f - factor), anchor.y * (1.f - factor), anchor.z * (1.f - factor), 1.f);
+
+    Model& model = scene.Models[m_Selected - spheres];
+    model.Transform = grow * model.Transform;
+
+    return true;
+}
+
 bool Gizmo::Drag(Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse) {
-    if (m_Axis < 0 || !valid(scene)) return false;
+    if (!dragging() || !valid(scene)) return false;
+
+    if (m_Uniform) return scaleUniform(scene, camera, screen, mouse);
 
     const gl::Vector3f origin = camera.GetPosition();
     const gl::Vector3f direction = MouseRay(camera, screen, mouse);
@@ -395,8 +500,8 @@ void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f sc
         for (const float corner : {0.f, 1.f, 2.f}) emit(to, from, color, 1.f, corner, 14.f, 6.f);
         };
 
-    auto square = [&](gl::Vector3f at, gl::Vector3f color) {
-        for (const float corner : {0.f, 1.f, 2.f, 0.f, 2.f, 3.f}) emit(at, at, color, 2.f, corner, 5.f, 0.f);
+    auto square = [&](gl::Vector3f at, gl::Vector3f color, float size) {
+        for (const float corner : {0.f, 1.f, 2.f, 0.f, 2.f, 3.f}) emit(at, at, color, 2.f, corner, size, 0.f);
         };
 
     auto ring = [&](gl::Vector3f center, int axis, float radius, float margin, gl::Vector3f color, float width) {
@@ -429,7 +534,10 @@ void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f sc
 
     if (handles(scene)) {
         const gl::Vector3f center = m_Axis >= 0 && m_Tool == Tool::Rotate ? m_Pivot : (min + max) * 0.5f;
-        const int active = m_Axis >= 0 ? m_Axis + (m_Sign < 0 ? 3 : 0) : pickAxis(scene, camera, screen, mouse, center);
+        const int active = m_Uniform ? UniformHandle
+            : m_Axis >= 0 ? m_Axis + (m_Sign < 0 ? 3 : 0)
+            : pickAxis(scene, camera, screen, mouse, center);
+        const bool uniform = active == UniformHandle;
 
         const float distance = std::sqrt((center - camera.GetPosition()).LengthSquared());
         const float length = GizmoLength(camera, center);
@@ -437,8 +545,9 @@ void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f sc
         const float radius = m_Tool == Tool::Rotate ? ringRadius(scene, center) : 0.f;
 
         for (int i = 0; i < (m_Tool == Tool::Scale ? 6 : 3); ++i) {
-            const gl::Vector3f color = i == active ? gl::Vector3f{1.f, 0.95f, 0.2f} : Axes[i % 3] * 0.9f;
-            const float width = i == active ? 3.f : 2.f;
+            const bool lit = i == active || uniform;
+            const gl::Vector3f color = lit ? gl::Vector3f{1.f, 0.95f, 0.2f} : Axes[i % 3] * 0.9f;
+            const float width = lit ? 3.f : 2.f;
 
             if (m_Tool == Tool::Rotate) {
                 ring(center, i, radius, 0.03f * distance + 0.05f * radius, color, width);
@@ -449,8 +558,12 @@ void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f sc
                 line(center, end, color, width);
 
                 if (m_Tool == Tool::Move) head(center, end, color);
-                else square(end, color);
+                else square(end, color, 5.f);
             }
+        }
+
+        if (m_Tool == Tool::Scale) {
+            square(center, uniform ? gl::Vector3f{1.f, 0.95f, 0.2f} : gl::Vector3f{0.85f, 0.85f, 0.85f}, UniformDrawSize);
         }
     }
 
