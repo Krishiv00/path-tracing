@@ -1,8 +1,6 @@
 #version 460 core
 
-in vec2 v_Screen;
-
-out vec4 FragColor;
+layout(local_size_x = 8, local_size_y = 8) in;
 
 struct Ray {
     vec3 Origin;
@@ -79,6 +77,8 @@ struct Emitter {
     uint Index;
     float Cdf;
     uint Material;
+    vec4 Center;
+    vec4 Normal;
 };
 
 layout(std430, binding = 5) readonly buffer EmitterBuffer {
@@ -86,6 +86,7 @@ layout(std430, binding = 5) readonly buffer EmitterBuffer {
 };
 
 uniform int u_Width;
+uniform int u_Height;
 uniform int u_Frame;
 uniform int u_Bounces;
 uniform int u_Sky;
@@ -178,6 +179,7 @@ const uint RefIndexMask = 0x03FFFFFFu;
 
 const uint SphereEmitter = 0xFFFFFFFFu;
 const int StackSize = 64;
+const int WeightedLimit = 16;
 
 float BoxDistance(vec3 boxMin, vec3 boxMax, vec3 origin, vec3 invDirection, float closest) {
     const vec3 t0 = (boxMin - origin) * invDirection;
@@ -369,31 +371,92 @@ float PowerDensity(Material material) {
     return material.Emission * dot(material.Color, vec3(0.2126, 0.7152, 0.0722)) / u_TotalPower;
 }
 
-float SphereLightPdf(vec3 point, Sphere sphere, Material material) {
+float LightWeight(Emitter emitter, vec3 point, vec3 normal) {
+    const vec3 toLight = emitter.Center.xyz - point;
+    const float distanceSquared = max(dot(toLight, toLight), max(emitter.Center.w, 1e-8));
+    const vec3 direction = toLight * inversesqrt(distanceSquared);
+
+    const float facing = emitter.Instance == SphereEmitter ? 1.0 : max(abs(dot(emitter.Normal.xyz, direction)), 0.05);
+    const float receiving = max(0.5 + 0.5 * dot(normal, direction), 0.05);
+
+    return emitter.Normal.w * facing * receiving / distanceSquared;
+}
+
+float HitChance(vec3 point, vec3 normal, HitInfo hit) {
+    if (u_EmitterCount > WeightedLimit) {
+        if (!hit.IsSphere) return PowerDensity(hit.Mat);
+
+        const float radius = u_Spheres[hit.Index].Radius;
+        return PowerDensity(hit.Mat) * 4.0 * Pi * radius * radius;
+    }
+
+    const uint instance = hit.IsSphere ? SphereEmitter : hit.Instance;
+    float sum = 0.0, mine = 0.0, area = 1.0;
+
+    for (int i = 0; i < u_EmitterCount; ++i) {
+        const Emitter emitter = u_Emitters[i];
+        const float weight = LightWeight(emitter, point, normal);
+        sum += weight;
+
+        if (emitter.Instance == instance && emitter.Index == hit.Index) {
+            mine = weight;
+            area = emitter.Center.w;
+        }
+    }
+
+    if (sum <= 0.0) return 0.0;
+    return hit.IsSphere ? mine / sum : mine / (sum * area);
+}
+
+float SphereLightPdf(vec3 point, Sphere sphere, float chance) {
     const float cone = ConeSize(point, sphere);
-    const float chance = PowerDensity(material) * 4.0 * Pi * sphere.Radius * sphere.Radius;
     return cone > 0.0 ? chance / (2.0 * Pi * cone) : 0.0;
 }
 
-float TriangleLightPdf(vec3 normal, vec3 direction, float distance, Material material) {
-    return 2.0 * PowerDensity(material) * distance * distance / max(abs(dot(normal, direction)), 1e-8);
+float TriangleLightPdf(vec3 normal, vec3 direction, float distance, float chancePerArea) {
+    return chancePerArea * distance * distance / max(abs(dot(normal, direction)), 1e-8);
 }
 
 vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
     const int count = u_EmitterCount;
     if (count == 0) return vec3(0.0);
 
-    // binary search the cumulative power
-    const float pick = RandomFloat(seed);
-    int low = 0, high = count - 1;
+    Emitter emitter = u_Emitters[0];
+    float chance;
 
-    while (low < high) {
-        const int middle = (low + high) / 2;
-        if (u_Emitters[middle].Cdf < pick) low = middle + 1;
-        else high = middle;
+    if (count > WeightedLimit) {
+        // binary search the cumulative power
+        const float pick = RandomFloat(seed);
+        int low = 0, high = count - 1;
+
+        while (low < high) {
+            const int middle = (low + high) / 2;
+            if (u_Emitters[middle].Cdf < pick) low = middle + 1;
+            else high = middle;
+        }
+
+        emitter = u_Emitters[low];
+        chance = emitter.Normal.w / u_TotalPower;
     }
 
-    const Emitter emitter = u_Emitters[low];
+    else {
+        // weighted pick
+        float sum = 0.0, picked = 0.0;
+
+        for (int i = 0; i < count; ++i) {
+            const Emitter candidate = u_Emitters[i];
+            const float weight = LightWeight(candidate, origin, normal);
+            sum += weight;
+
+            if (RandomFloat(seed) * sum < weight) {
+                emitter = candidate;
+                picked = weight;
+            }
+        }
+
+        chance = picked / sum;
+    }
+
     const uint instance = emitter.Instance;
     const bool isSphere = instance == SphereEmitter;
     const uint index = emitter.Index;
@@ -418,7 +481,7 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
 
         shadow.Direction = (u * cos(phi) + v * sin(phi)) * sinTheta + w * cosTheta;
         distance = IntersectSphere(shadow, sphere);
-        lightPdf = SphereLightPdf(origin, sphere, material);
+        lightPdf = SphereLightPdf(origin, sphere, chance);
     }
 
     else {
@@ -433,7 +496,7 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
         if (distance <= Epsilon) return vec3(0.0);
 
         shadow.Direction = offset / distance;
-        lightPdf = TriangleLightPdf(WorldNormal(instance, cross(tri.Edge1.xyz, tri.Edge2.xyz)), shadow.Direction, distance, material);
+        lightPdf = TriangleLightPdf(emitter.Normal.xyz, shadow.Direction, distance, chance / emitter.Center.w);
     }
 
     const float cosine = dot(normal, shadow.Direction);
@@ -456,6 +519,7 @@ vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
     vec3 throughput = vec3(1.0);
 
     for (int bounce = 0; bounce < u_Bounces; ++bounce) {
+        const vec3 normal = hit.Normal;
         const bool diffuse = hit.Mat.Roughness >= 1.0 || RandomFloat(seed) < hit.Mat.Roughness;
         const vec3 origin = hit.Point + hit.Normal * Epsilon;
 
@@ -488,10 +552,12 @@ vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
         if (hit.Mat.Emission > 0.0) {
             float weight = 1.0;
 
-            if (bsdfPdf > 0.0 && PowerDensity(hit.Mat) > 0.0) {
+            const float chance = bsdfPdf > 0.0 ? HitChance(origin, normal, hit) : 0.0;
+
+            if (chance > 0.0) {
                 const float lightPdf = hit.IsSphere
-                    ? SphereLightPdf(origin, u_Spheres[hit.Index], hit.Mat)
-                    : TriangleLightPdf(hit.Normal, direction, hit.Distance, hit.Mat);
+                    ? SphereLightPdf(origin, u_Spheres[hit.Index], chance)
+                    : TriangleLightPdf(hit.Normal, direction, hit.Distance, chance);
                 weight = PowerHeuristic(bsdfPdf, lightPdf);
             }
 
@@ -510,25 +576,23 @@ vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
 }
 
 void main() {
-    const Ray cameraRay = ShootRay(v_Screen);
-    const uvec2 pixel = uvec2(gl_FragCoord.xy);
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= uint(u_Width) || pixel.y >= uint(u_Height)) return;
+
     const uint index = pixel.y * uint(u_Width) + pixel.x;
+    uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
+
+    // subpixel jitter for anti-aliasing
+    const vec2 jitter = vec2(RandomFloat(seed), RandomFloat(seed));
+    const Ray cameraRay = ShootRay((vec2(pixel) + jitter) / vec2(u_Width, u_Height) * 2.0 - 1.0);
 
     const HitInfo primary = Intersect(cameraRay);
 
-    vec3 color;
+    vec3 color = primary.Hit
+        ? primary.Mat.Color * TracePath(cameraRay, primary, seed)
+        : SkyColor(cameraRay.Direction);
 
-    if (primary.Hit) {
-        uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
-
-        color = primary.Mat.Color * TracePath(cameraRay, primary, seed);
-        if (u_Frame > 0) color = mix(u_Accumulation[index].rgb, color, 1.0 / float(u_Frame + 1));
-    }
-
-    else {
-        color = SkyColor(cameraRay.Direction);
-    }
+    if (u_Frame > 0) color = mix(u_Accumulation[index].rgb, color, 1.0 / float(u_Frame + 1));
 
     u_Accumulation[index] = vec4(color, 1.0);
-    FragColor = vec4(color, 1.0);
 }

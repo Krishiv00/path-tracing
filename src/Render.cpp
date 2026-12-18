@@ -252,6 +252,10 @@ struct GpuEmitter {
     std::uint32_t Index;
     float Cdf;
     std::uint32_t Material;
+    gl::Vector3f Center;
+    float Area;
+    gl::Vector3f Normal;
+    float Power;
 };
 
 constexpr std::uint32_t SphereEmitter = 0xFFFFFFFFu;
@@ -263,10 +267,7 @@ static_assert(sizeof(GpuInstance) % 16 == 0);
 static_assert(sizeof(GpuEmitter) % 16 == 0);
 
 bool PathTracer::LoadScene(const Scene& scene) {
-    if (!m_Shader.LoadFromFile(
-        "Resources/Shaders/path/base.vert",
-        "Resources/Shaders/path/base.frag"
-    )) return false;
+    if (!m_TraceShader.LoadFromFile("Resources/Shaders/path/trace.comp")) return false;
 
     if (!m_PresentShader.LoadFromFile(
         "Resources/Shaders/path/base.vert",
@@ -429,11 +430,11 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
     std::vector<GpuEmitter> emitters;
     float totalPower = 0.f;
 
-    auto addEmitter = [&](std::uint32_t instance, std::uint32_t index, std::uint32_t material, float power) {
-        if (power <= 0.f) return;
+    auto addEmitter = [&](std::uint32_t instance, std::uint32_t index, std::uint32_t material, const EmitterShape& shape) {
+        if (shape.Power <= 0.f) return;
 
-        totalPower += power;
-        emitters.push_back({instance, index, totalPower, material});
+        totalPower += shape.Power;
+        emitters.push_back({instance, index, totalPower, material, shape.Center, shape.Area, shape.Normal, shape.Power});
         };
 
     for (const std::uint32_t item : order) {
@@ -442,7 +443,9 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
             const Sphere& sphere = scene.Spheres[item - models.size()];
             const std::uint32_t index = static_cast<std::uint32_t>(spheres.size());
 
-            addEmitter(SphereEmitter, index, static_cast<std::uint32_t>(m_PaletteCount) + index, EmitterPower(sphere.Mat, 4.f * Pi * sphere.Radius * sphere.Radius));
+            const float area = 4.f * Pi * sphere.Radius * sphere.Radius;
+
+            addEmitter(SphereEmitter, index, static_cast<std::uint32_t>(m_PaletteCount) + index, {sphere.Origin, gl::Vector3f(0.f, 0.f, 0.f), area, EmitterPower(sphere.Mat, area)});
 
             spheres.push_back({sphere.Origin, sphere.Radius});
             sphereMaterials.push_back({sphere.Mat.Color, sphere.Mat.Emission, sphere.Mat.Roughness});
@@ -457,13 +460,20 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
         const glm::mat3 linear(model.Transform);
 
         if (!cache.Valid || cache.Linear != linear) {
-            cache.Powers.resize(cache.Records.size());
+            cache.Shapes.resize(cache.Records.size());
 
             for (std::size_t r = 0; r < cache.Records.size(); ++r) {
                 const Triangle& tri = model.Triangles[model.Emissive[r]];
                 const gl::Vector3f cross = TransformVector(model.Transform, tri.B - tri.A).Cross(TransformVector(model.Transform, tri.C - tri.A));
 
-                cache.Powers[r] = EmitterPower(tri.Mat, std::sqrt(cross.LengthSquared()));
+                const float length = std::sqrt(cross.LengthSquared());
+                const float area = 0.5f * length; // same units as spheres
+
+                cache.Shapes[r] = {
+                    (tri.A + tri.B + tri.C) * (1.f / 3.f),
+                    length > 0.f ? cross * (1.f / length) : gl::Vector3f(0.f, 1.f, 0.f),
+                    area, EmitterPower(tri.Mat, area)
+                };
             }
 
             cache.Linear = linear;
@@ -471,7 +481,10 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
         }
 
         for (std::size_t r = 0; r < cache.Records.size(); ++r) {
-            addEmitter(instance, cache.Records[r].Triangle, cache.Records[r].Material, cache.Powers[r]);
+            EmitterShape shape = cache.Shapes[r];
+            shape.Center = TransformPoint(model.Transform, shape.Center);
+
+            addEmitter(instance, cache.Records[r].Triangle, cache.Records[r].Material, shape);
         }
 
         instances.push_back({model.Transform, glm::inverse(model.Transform), m_Roots[index]});
@@ -505,6 +518,11 @@ void PathTracer::resizeBuffers(int width, int height) {
     m_AccumulationBuffer.Allocate(pixels * 16);
 }
 
+void PathTracer::present(int width) {
+    m_PresentShader.SetUniform<int>("u_Width", width);
+    m_Vertices.DrawEmpty(3);
+}
+
 void PathTracer::Render(const gl::Camera3D camera) {
     constexpr int MaxSamples = 4096; // the image has converged, stop tracing
     constexpr int StillBounces = 4, MovingBounces = 2;
@@ -535,8 +553,7 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_AccumulationBuffer.Bind();
 
     if (m_Frame >= MaxSamples) {
-        m_PresentShader.SetUniform<int>("u_Width", width);
-        m_Vertices.DrawEmpty(3);
+        present(width);
         return;
     }
 
@@ -547,27 +564,30 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_EmitterBuffer.Bind();
     m_InstanceBuffer.Bind();
 
-    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Position", camera.GetPosition());
-    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Forward", camera.GetForward());
-    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Right", camera.GetRight());
-    m_Shader.SetUniform<gl::Vector3f>("u_Camera.Up", camera.GetUp());
-    m_Shader.SetUniform<float>("u_Camera.Aspect", camera.GetAspect());
-    m_Shader.SetUniform<float>("u_Camera.Scale", std::tan(camera.GetFov().AsRadians() * 0.5f));
+    m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Position", camera.GetPosition());
+    m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Forward", camera.GetForward());
+    m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Right", camera.GetRight());
+    m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Up", camera.GetUp());
+    m_TraceShader.SetUniform<float>("u_Camera.Aspect", camera.GetAspect());
+    m_TraceShader.SetUniform<float>("u_Camera.Scale", std::tan(camera.GetFov().AsRadians() * 0.5f));
 
-    m_Shader.SetUniform<int>("u_Frame", m_Frame);
-    m_Shader.SetUniform<int>("u_Bounces", moving ? MovingBounces : StillBounces);
-    m_Shader.SetUniform<int>("u_Width", width);
-    m_Shader.SetUniform<int>("u_Sky", m_SkyEnabled);
+    m_TraceShader.SetUniform<int>("u_Frame", m_Frame);
+    m_TraceShader.SetUniform<int>("u_Bounces", moving ? MovingBounces : StillBounces);
+    m_TraceShader.SetUniform<int>("u_Width", width);
+    m_TraceShader.SetUniform<int>("u_Height", height);
+    m_TraceShader.SetUniform<int>("u_Sky", m_SkyEnabled);
 
-    m_Shader.SetUniform<int>("u_HasGeometry", m_HasGeometry);
-    m_Shader.SetUniform<int>("u_SphereMaterials", static_cast<int>(m_PaletteCount));
-    m_Shader.SetUniform<int>("u_TopRoot", static_cast<int>(m_TopRoot));
-    m_Shader.SetUniform<int>("u_EmitterCount", static_cast<int>(m_EmitterCount));
-    m_Shader.SetUniform<float>("u_TotalPower", std::max(m_TotalPower, 1e-8f));
+    m_TraceShader.SetUniform<int>("u_HasGeometry", m_HasGeometry);
+    m_TraceShader.SetUniform<int>("u_SphereMaterials", static_cast<int>(m_PaletteCount));
+    m_TraceShader.SetUniform<int>("u_TopRoot", static_cast<int>(m_TopRoot));
+    m_TraceShader.SetUniform<int>("u_EmitterCount", static_cast<int>(m_EmitterCount));
+    m_TraceShader.SetUniform<float>("u_TotalPower", std::max(m_TotalPower, 1e-8f));
 
-    m_Vertices.DrawEmpty(3);
+    m_TraceShader.DispatchThreads(width, height);
 
     gl::Barrier(gl::BarrierType::Storage);
 
     if (!moving) ++m_Frame;
+
+    present(width);
 }

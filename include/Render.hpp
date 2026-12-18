@@ -10,9 +10,6 @@
 
 class Renderer {
 protected:
-    gl::Shader m_Shader;
-    gl::VertexArray m_Vertices;
-
     bool m_SkyEnabled = true;
 
 public:
@@ -30,6 +27,7 @@ public:
 
 class Rasterizer : public Renderer {
 private:
+    gl::Shader m_Shader;
     gl::Shader m_SphereShader;
     gl::VertexArray m_Spheres;
 
@@ -54,6 +52,7 @@ public:
 class PathTracer : public Renderer {
 private:
     void resizeBuffers(int width, int height);
+    void present(int width);
 
     gl::SSBO m_TriangleBuffer{0};
     gl::SSBO m_SphereBuffer{1};
@@ -67,10 +66,15 @@ private:
         std::uint32_t Material;
     };
 
+    struct EmitterShape {
+        gl::Vector3f Center, Normal;
+        float Area, Power;
+    };
+
     struct ModelEmitters {
         std::uint32_t Id = 0;
         std::vector<EmitterRecord> Records;
-        std::vector<float> Powers;
+        std::vector<EmitterShape> Shapes;
         glm::mat3 Linear{0.f};
         bool Valid = false;
     };
@@ -83,7 +87,9 @@ private:
     bool m_HasGeometry = false;
     float m_TotalPower = 0.f;
 
+    gl::ComputeShader m_TraceShader;
     gl::Shader m_PresentShader;
+    gl::VertexArray m_Vertices;
 
     gl::SSBO m_AccumulationBuffer{4};
 
