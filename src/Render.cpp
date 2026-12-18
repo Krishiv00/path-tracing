@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <unordered_map>
 
 #include "Bvh.hpp"
@@ -231,9 +233,9 @@ struct GpuMaterial {
 };
 
 struct GpuTriangle {
-    gl::Vector3f A; float _pad0;
-    gl::Vector3f Edge1; float _pad1;
-    gl::Vector3f Edge2; float _pad2;
+    gl::Vector3f A; std::uint32_t Material;
+    gl::Vector3f Edge1; float _pad0;
+    gl::Vector3f Edge2; float _pad1;
 };
 
 struct GpuSphere {
@@ -249,6 +251,7 @@ struct GpuEmitter {
     std::uint32_t Instance;
     std::uint32_t Index;
     float Cdf;
+    std::uint32_t Material;
 };
 
 constexpr std::uint32_t SphereEmitter = 0xFFFFFFFFu;
@@ -257,6 +260,7 @@ static_assert(sizeof(GpuMaterial) % 16 == 0);
 static_assert(sizeof(GpuTriangle) % 16 == 0);
 static_assert(sizeof(GpuSphere) % 16 == 0);
 static_assert(sizeof(GpuInstance) % 16 == 0);
+static_assert(sizeof(GpuEmitter) % 16 == 0);
 
 bool PathTracer::LoadScene(const Scene& scene) {
     if (!m_Shader.LoadFromFile(
@@ -276,34 +280,96 @@ bool PathTracer::LoadScene(const Scene& scene) {
     return true;
 }
 
-void PathTracer::UpdateScene(const Scene& scene) {
-    const std::size_t reserved = 2 * (scene.Models.size() + scene.Spheres.size());
+class MaterialPalette {
+private:
+    struct Key {
+        std::uint32_t Bits[5];
 
-    std::vector<BvhNode> nodes(reserved);
-    std::vector<GpuTriangle> triangles;
-    std::vector<GpuMaterial> materials;
-
-    m_Roots.clear();
-
-    for (const auto& model : scene.Models) {
-        const std::uint32_t nodeBase = static_cast<std::uint32_t>(nodes.size());
-        const std::uint32_t triangleBase = static_cast<std::uint32_t>(triangles.size());
-
-        m_Roots.push_back(nodeBase);
-
-        for (BvhNode node : model.Nodes) {
-            node.First += node.Count == 0 ? nodeBase : triangleBase;
-            nodes.push_back(node);
+        explicit Key(const Material& m) {
+            const float values[5] = {m.Color.x, m.Color.y, m.Color.z, m.Emission, m.Roughness};
+            std::memcpy(Bits, values, sizeof(Bits));
         }
 
+        bool operator==(const Key& other) const {
+            return std::memcmp(Bits, other.Bits, sizeof(Bits)) == 0;
+        }
+    };
+
+    struct KeyHash {
+        std::size_t operator()(const Key& key) const {
+            std::size_t hash = 1469598103934665603ull;
+
+            for (const std::uint32_t bits : key.Bits) {
+                hash ^= bits;
+                hash *= 1099511628211ull;
+            }
+
+            return hash;
+        }
+    };
+
+    std::vector<GpuMaterial> m_Entries;
+    std::unordered_map<Key, std::uint32_t, KeyHash> m_Lookup;
+    Key m_LastKey{Material{}};
+    std::uint32_t m_Last = 0xFFFFFFFFu;
+
+public:
+    std::uint32_t Index(const Material& material) {
+        const Key key(material);
+        if (m_Last != 0xFFFFFFFFu && key == m_LastKey) return m_Last;
+
+        const auto [it, added] = m_Lookup.try_emplace(key, static_cast<std::uint32_t>(m_Entries.size()));
+        if (added) m_Entries.push_back({material.Color, material.Emission, material.Roughness});
+
+        m_LastKey = key;
+        return m_Last = it->second;
+    }
+
+    std::vector<GpuMaterial> Take() {
+        return std::move(m_Entries);
+    }
+};
+
+void PathTracer::UpdateScene(const Scene& scene) {
+    std::size_t triangleTotal = 0;
+    for (const auto& model : scene.Models) triangleTotal += model.Triangles.size();
+
+    if (triangleTotal >= RefIndexLimit) {
+        std::fprintf(stderr, "[PathTracer] %zu triangles do not fit the 26 bit leaf index, scene not uploaded\n", triangleTotal);
+        return;
+    }
+
+    const std::size_t reserved = scene.Models.size() + scene.Spheres.size();
+
+    std::vector<WideNode> nodes(reserved);
+    std::vector<GpuTriangle> triangles;
+    triangles.reserve(triangleTotal);
+    MaterialPalette palette;
+
+    m_Roots.clear();
+    m_ModelEmitters.clear();
+
+    for (const auto& model : scene.Models) {
+        const std::uint32_t triangleBase = static_cast<std::uint32_t>(triangles.size());
+
+        m_Roots.push_back(PackWideBvh(model.Nodes, triangleBase, nodes));
+
         for (const auto& tri : model.Triangles) {
-            triangles.push_back({tri.A, 0.f, tri.B - tri.A, 0.f, tri.C - tri.A, 0.f});
-            materials.push_back({tri.Mat.Color, tri.Mat.Emission, tri.Mat.Roughness});
+            triangles.push_back({tri.A, palette.Index(tri.Mat), tri.B - tri.A, 0.f, tri.C - tri.A, 0.f});
+        }
+
+        ModelEmitters& emitters = m_ModelEmitters.emplace_back();
+        emitters.Id = model.Id;
+        emitters.Records.reserve(model.Emissive.size());
+
+        for (const std::uint32_t i : model.Emissive) {
+            emitters.Records.push_back({triangleBase + i, palette.Index(model.Triangles[i].Mat)});
         }
     }
 
-    m_TriangleCount = triangles.size();
-    materials.resize(triangles.size() + scene.Spheres.size());
+    std::vector<GpuMaterial> materials = palette.Take();
+    m_PaletteCount = materials.size();
+    materials.resize(m_PaletteCount + scene.Spheres.size());
 
     m_NodeBuffer.Upload(nodes);
     m_TriangleBuffer.Upload(triangles);
@@ -320,7 +386,20 @@ static void Store(gl::SSBO& buffer, const std::vector<T>& data) {
     else buffer.Upload(data);
 }
 
+static float EmitterPower(const Material& mat, float area) {
+    const float luminance = 0.2126f * mat.Color.x + 0.7152f * mat.Color.y + 0.0722f * mat.Color.z;
+    return mat.Emission * luminance * area;
+}
+
 void PathTracer::UpdateTransforms(const Scene& scene) {
+    bool stale = m_ModelEmitters.size() != scene.Models.size();
+    for (std::size_t i = 0; !stale && i < scene.Models.size(); ++i) stale = m_ModelEmitters[i].Id != scene.Models[i].Id;
+
+    if (stale) {
+        UpdateScene(scene);
+        return;
+    }
+
     std::vector<BvhItem> items;
     std::vector<std::uint32_t> models;
 
@@ -341,36 +420,29 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
     std::vector<std::uint32_t> order;
     const std::vector<BvhNode> top = BuildBvh(items, order, 2, 1);
 
+    std::vector<WideNode> topNodes;
+    const std::uint32_t topRoot = PackWideBvh(top, 0, topNodes);
+
     std::vector<GpuInstance> instances;
     std::vector<GpuSphere> spheres;
     std::vector<GpuMaterial> sphereMaterials;
     std::vector<GpuEmitter> emitters;
     float totalPower = 0.f;
 
-    // lights are picked in proportion to the power they give off
-    auto addEmitter = [&](const Material& mat, std::uint32_t instance, std::uint32_t index, float area) {
-        const float luminance = 0.2126f * mat.Color.x + 0.7152f * mat.Color.y + 0.0722f * mat.Color.z;
-        const float power = mat.Emission * luminance * area;
+    auto addEmitter = [&](std::uint32_t instance, std::uint32_t index, std::uint32_t material, float power) {
         if (power <= 0.f) return;
 
         totalPower += power;
-        emitters.push_back({instance, index, totalPower});
+        emitters.push_back({instance, index, totalPower, material});
         };
-
-    std::size_t triangleBase = 0;
-    std::vector<std::uint32_t> triangleBases;
-
-    for (const auto& model : scene.Models) {
-        triangleBases.push_back(static_cast<std::uint32_t>(triangleBase));
-        triangleBase += model.Triangles.size();
-    }
 
     for (const std::uint32_t item : order) {
         if (items[item].IsSphere) {
             constexpr float Pi = 3.14159265f;
             const Sphere& sphere = scene.Spheres[item - models.size()];
+            const std::uint32_t index = static_cast<std::uint32_t>(spheres.size());
 
-            addEmitter(sphere.Mat, SphereEmitter, static_cast<std::uint32_t>(spheres.size()), 4.f * Pi * sphere.Radius * sphere.Radius);
+            addEmitter(SphereEmitter, index, static_cast<std::uint32_t>(m_PaletteCount) + index, EmitterPower(sphere.Mat, 4.f * Pi * sphere.Radius * sphere.Radius));
 
             spheres.push_back({sphere.Origin, sphere.Radius});
             sphereMaterials.push_back({sphere.Mat.Color, sphere.Mat.Emission, sphere.Mat.Roughness});
@@ -381,11 +453,25 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
         const Model& model = scene.Models[index];
         const std::uint32_t instance = static_cast<std::uint32_t>(instances.size());
 
-        for (const std::uint32_t i : model.Emissive) {
-            const Triangle& tri = model.Triangles[i];
-            const gl::Vector3f cross = TransformVector(model.Transform, tri.B - tri.A).Cross(TransformVector(model.Transform, tri.C - tri.A));
+        ModelEmitters& cache = m_ModelEmitters[index];
+        const glm::mat3 linear(model.Transform);
 
-            addEmitter(tri.Mat, instance, triangleBases[index] + i, std::sqrt(cross.LengthSquared()));
+        if (!cache.Valid || cache.Linear != linear) {
+            cache.Powers.resize(cache.Records.size());
+
+            for (std::size_t r = 0; r < cache.Records.size(); ++r) {
+                const Triangle& tri = model.Triangles[model.Emissive[r]];
+                const gl::Vector3f cross = TransformVector(model.Transform, tri.B - tri.A).Cross(TransformVector(model.Transform, tri.C - tri.A));
+
+                cache.Powers[r] = EmitterPower(tri.Mat, std::sqrt(cross.LengthSquared()));
+            }
+
+            cache.Linear = linear;
+            cache.Valid = true;
+        }
+
+        for (std::size_t r = 0; r < cache.Records.size(); ++r) {
+            addEmitter(instance, cache.Records[r].Triangle, cache.Records[r].Material, cache.Powers[r]);
         }
 
         instances.push_back({model.Transform, glm::inverse(model.Transform), m_Roots[index]});
@@ -395,10 +481,11 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
     m_TotalPower = totalPower;
     m_EmitterCount = emitters.size();
     m_HasGeometry = !top.empty();
+    m_TopRoot = topRoot;
 
-    if (!top.empty()) m_NodeBuffer.Update(top.data(), top.size() * sizeof(BvhNode));
+    if (!topNodes.empty()) m_NodeBuffer.Update(topNodes.data(), topNodes.size() * sizeof(WideNode));
     if (!sphereMaterials.empty()) {
-        m_MaterialBuffer.Update(sphereMaterials.data(), sphereMaterials.size() * sizeof(GpuMaterial), m_TriangleCount * sizeof(GpuMaterial));
+        m_MaterialBuffer.Update(sphereMaterials.data(), sphereMaterials.size() * sizeof(GpuMaterial), m_PaletteCount * sizeof(GpuMaterial));
     }
 
     Store(m_SphereBuffer, spheres);
@@ -473,7 +560,8 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_Shader.SetUniform<int>("u_Sky", m_SkyEnabled);
 
     m_Shader.SetUniform<int>("u_HasGeometry", m_HasGeometry);
-    m_Shader.SetUniform<int>("u_TriangleCount", static_cast<int>(m_TriangleCount));
+    m_Shader.SetUniform<int>("u_SphereMaterials", static_cast<int>(m_PaletteCount));
+    m_Shader.SetUniform<int>("u_TopRoot", static_cast<int>(m_TopRoot));
     m_Shader.SetUniform<int>("u_EmitterCount", static_cast<int>(m_EmitterCount));
     m_Shader.SetUniform<float>("u_TotalPower", std::max(m_TotalPower, 1e-8f));
 

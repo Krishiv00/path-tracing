@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 #include "Bvh.hpp"
@@ -200,4 +202,48 @@ std::vector<BvhNode> BuildBvh(const std::vector<BvhItem>& items, std::vector<std
     }
 
     return nodes;
+}
+
+std::uint32_t PackWideBvh(const std::vector<BvhNode>& nodes, std::uint32_t leafBase, std::vector<WideNode>& out) {
+    if (nodes.empty()) return 0;
+
+    const std::uint32_t base = static_cast<std::uint32_t>(out.size());
+
+    std::vector<std::uint32_t> slot(nodes.size(), 0xFFFFFFFFu);
+    std::uint32_t interior = 0;
+
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].Count == 0) slot[i] = base + interior++;
+    }
+
+    auto reference = [&](std::uint32_t i) -> std::uint32_t {
+        const BvhNode& node = nodes[i];
+        if (node.Count == 0) return slot[i];
+
+        const std::uint32_t count = node.Count & ~SphereFlag;
+
+        if (count == 0 || count > RefCountMax || node.First + leafBase >= RefIndexLimit) {
+            std::fprintf(stderr, "[BVH] leaf does not fit the GPU reference format (count %u, first %u)\n", count, node.First + leafBase);
+            std::abort();
+        }
+
+        return RefLeaf | ((node.Count & SphereFlag) ? RefSphere : 0u) | (count << RefCountShift) | (node.First + leafBase);
+        };
+
+    out.resize(base + interior);
+
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const BvhNode& node = nodes[i];
+        if (node.Count != 0) continue;
+
+        const BvhNode& left = nodes[node.First];
+        const BvhNode& right = nodes[node.First + 1];
+
+        out[slot[i]] = {
+            left.Min, reference(node.First), left.Max, 0u,
+            right.Min, reference(node.First + 1), right.Max, 0u
+        };
+    }
+
+    return reference(0);
 }

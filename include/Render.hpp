@@ -62,8 +62,23 @@ private:
     gl::SSBO m_EmitterBuffer{5};
     gl::SSBO m_InstanceBuffer{6};
 
+    struct EmitterRecord {
+        std::uint32_t Triangle;
+        std::uint32_t Material;
+    };
+
+    struct ModelEmitters {
+        std::uint32_t Id = 0;
+        std::vector<EmitterRecord> Records;
+        std::vector<float> Powers;
+        glm::mat3 Linear{0.f};
+        bool Valid = false;
+    };
+
     std::vector<std::uint32_t> m_Roots;
-    std::size_t m_TriangleCount = 0;
+    std::vector<ModelEmitters> m_ModelEmitters;
+    std::uint32_t m_TopRoot = 0;
+    std::size_t m_PaletteCount = 0;
     std::size_t m_EmitterCount = 0;
     bool m_HasGeometry = false;
     float m_TotalPower = 0.f;
