@@ -155,19 +155,19 @@ void Application::HandleEvents() {
         }
 
         else if (const auto* moved = event->GetIf<gl::Event::MouseMoved>()) {
-            constexpr gl::Angle sensitivity = gl::Radians(0.0025f); // per pixel
+            constexpr gl::Angle Sensitivity = gl::Radians(0.0025f); // per pixel
 
             m_Mouse = gl::Vector2f(static_cast<float>(moved->Position.x), static_cast<float>(moved->Position.y));
 
             if (m_Orbiting) {
-                m_PendingYaw += sensitivity * static_cast<float>(moved->Delta.x);
-                m_PendingPitch += sensitivity * static_cast<float>(-moved->Delta.y);
+                m_PendingYaw += Sensitivity * static_cast<float>(moved->Delta.x);
+                m_PendingPitch += Sensitivity * static_cast<float>(-moved->Delta.y);
             }
 
             else if (m_Window.IsMouseCaptured()) {
                 m_Camera.Rotate(
-                    sensitivity * static_cast<float>(moved->Delta.x),
-                    sensitivity * static_cast<float>(-moved->Delta.y)
+                    Sensitivity * static_cast<float>(moved->Delta.x),
+                    Sensitivity * static_cast<float>(-moved->Delta.y)
                 );
             }
         }
@@ -308,10 +308,10 @@ void Application::updateEditorCamera(float deltaTime) {
     constexpr float ZoomResponse = 14.f;
     constexpr float ZoomPerNotch = 0.85f;
 
-    auto share = [deltaTime](float response) { return 1.f - std::exp(-response * deltaTime); };
+    auto smoothing = [deltaTime](float response) { return 1.f - std::exp(-response * deltaTime); };
 
     if (m_PendingYaw != gl::Angle() || m_PendingPitch != gl::Angle()) {
-        float k = share(OrbitResponse);
+        float k = smoothing(OrbitResponse);
         if (std::hypot(m_PendingYaw.AsRadians(), m_PendingPitch.AsRadians()) < 5e-4f) k = 1.f;
 
         const gl::Vector3f offset = m_Camera.GetPosition() - m_OrbitPivot;
@@ -327,7 +327,7 @@ void Application::updateEditorCamera(float deltaTime) {
     }
 
     if (m_PendingPan.LengthSquared() > 0.f) {
-        float k = share(10.f);
+        float k = smoothing(10.f);
         if (m_PendingPan.LengthSquared() < 1e-6f) k = 1.f;
 
         m_Camera.Move(m_PendingPan * k);
@@ -335,7 +335,7 @@ void Application::updateEditorCamera(float deltaTime) {
     }
 
     if (m_PendingZoom != 0.f) {
-        float k = share(ZoomResponse);
+        float k = smoothing(ZoomResponse);
         if (std::abs(m_PendingZoom) < 0.01f) k = 1.f;
 
         const gl::Vector3f offset = m_Camera.GetPosition() - m_ZoomTarget;

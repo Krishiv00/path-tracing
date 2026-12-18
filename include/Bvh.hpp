@@ -5,7 +5,7 @@
 
 #include "Scene.hpp"
 
-constexpr std::uint32_t SphereFlag = 0x80000000u;
+constexpr std::uint32_t SphereCountFlag = 0x80000000u;
 
 struct BvhItem {
     gl::Vector3f Min, Max;

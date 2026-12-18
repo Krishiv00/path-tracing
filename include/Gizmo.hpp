@@ -12,8 +12,8 @@ enum class Tool {
 
 class Gizmo {
 private:
-    bool valid(const Scene& scene) const;
-    bool handles(const Scene& scene) const;
+    bool hasSelection(const Scene& scene) const;
+    bool hasHandles(const Scene& scene) const;
     void bounds(const Scene& scene, gl::Vector3f& min, gl::Vector3f& max) const;
     float ringRadius(const Scene& scene, gl::Vector3f center) const;
     int pickAxis(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse, gl::Vector3f center) const;
@@ -40,9 +40,9 @@ private:
     bool m_Locked = false;
     int m_AnchorAxis = -1;
     int m_AnchorSign = 1;
-    gl::Vector2f m_Press;
-    gl::Vector2f m_Last;
-    gl::Vector2f m_Direction;
+    gl::Vector2f m_PressMouse;
+    gl::Vector2f m_LastMouse;
+    gl::Vector2f m_DragDirection;
 
 public:
     bool Load();

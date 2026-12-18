@@ -67,11 +67,11 @@ static std::optional<float> AngleOnPlane(gl::Vector3f origin, gl::Vector3f direc
     return std::atan2(Dot(offset, Axes[(axis + 2) % 3]), Dot(offset, Axes[(axis + 1) % 3]));
 }
 
-static float GizmoLength(const gl::Camera3D& camera, gl::Vector3f center) {
+static float HandleLength(const gl::Camera3D& camera, gl::Vector3f center) {
     return 0.15f * std::sqrt((center - camera.GetPosition()).LengthSquared());
 }
 
-static int Count(const Scene& scene) {
+static int SelectableCount(const Scene& scene) {
     return static_cast<int>(scene.Spheres.size() + scene.Models.size());
 }
 
@@ -106,24 +106,24 @@ bool Gizmo::Load() {
     return true;
 }
 
-bool Gizmo::valid(const Scene& scene) const {
-    return m_Selected >= 0 && m_Selected < Count(scene);
+bool Gizmo::hasSelection(const Scene& scene) const {
+    return m_Selected >= 0 && m_Selected < SelectableCount(scene);
 }
 
 void Gizmo::Cycle(const Scene& scene) {
-    if (Count(scene) == 0) return;
+    if (SelectableCount(scene) == 0) return;
 
-    m_Selected = (m_Selected + 1) % Count(scene);
+    m_Selected = (m_Selected + 1) % SelectableCount(scene);
 }
 
 void Gizmo::SelectLast(const Scene& scene) {
-    m_Selected = Count(scene) - 1;
+    m_Selected = SelectableCount(scene) - 1;
     m_Axis = -1;
     m_Uniform = false;
 }
 
 bool Gizmo::Delete(Scene& scene) {
-    if (!valid(scene)) return false;
+    if (!hasSelection(scene)) return false;
 
     const int spheres = static_cast<int>(scene.Spheres.size());
 
@@ -137,12 +137,12 @@ bool Gizmo::Delete(Scene& scene) {
     return true;
 }
 
-bool Gizmo::handles(const Scene& scene) const {
+bool Gizmo::hasHandles(const Scene& scene) const {
     return m_Tool != Tool::Rotate || m_Selected >= static_cast<int>(scene.Spheres.size());
 }
 
 bool Gizmo::Center(const Scene& scene, gl::Vector3f& center) const {
-    if (!valid(scene)) return false;
+    if (!hasSelection(scene)) return false;
 
     gl::Vector3f min, max;
     bounds(scene, min, max);
@@ -179,7 +179,7 @@ float Gizmo::HalfThickness(const Scene& scene) const {
 float Gizmo::ringRadius(const Scene& scene, gl::Vector3f center) const {
     const Model& model = scene.Models[m_Selected - static_cast<int>(scene.Spheres.size())];
 
-    return std::max(model.Radius(center) * 1.05f, 0.1f);
+    return std::max(model.BoundingRadius(center) * 1.05f, 0.1f);
 }
 
 int Gizmo::pickAxis(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse, gl::Vector3f center) const {
@@ -190,7 +190,7 @@ int Gizmo::pickAxis(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f
         return UniformHandle;
     }
 
-    const float length = m_Tool == Tool::Rotate ? ringRadius(scene, center) : GizmoLength(camera, center);
+    const float length = m_Tool == Tool::Rotate ? ringRadius(scene, center) : HandleLength(camera, center);
 
     int best = -1;
     float closest = 10.f; // pixels
@@ -227,7 +227,7 @@ void Gizmo::Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f s
     const gl::Vector3f direction = MouseRay(camera, screen, mouse);
 
     // the handles are on top
-    if (valid(scene) && handles(scene)) {
+    if (hasSelection(scene) && hasHandles(scene)) {
         gl::Vector3f min, max;
         bounds(scene, min, max);
         const gl::Vector3f center = (min + max) * 0.5f;
@@ -237,7 +237,7 @@ void Gizmo::Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f s
             m_Uniform = true;
             m_Locked = false;
             m_AnchorAxis = -1;
-            m_Press = m_Last = mouse;
+            m_PressMouse = m_LastMouse = mouse;
             return;
         }
 
@@ -285,7 +285,7 @@ void Gizmo::Press(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f s
 }
 
 bool Gizmo::Move(Scene& scene, gl::Vector3f offset) {
-    if (!valid(scene) || offset.LengthSquared() < 1e-10f) return false;
+    if (!hasSelection(scene) || offset.LengthSquared() < 1e-10f) return false;
 
     const int spheres = static_cast<int>(scene.Spheres.size());
 
@@ -364,26 +364,26 @@ bool Gizmo::scaleUniform(Scene& scene, const gl::Camera3D& camera, gl::Vector2f 
 
     const gl::Vector3f center = (min + max) * 0.5f;
 
-    float dx = mouse.x - m_Last.x, dy = mouse.y - m_Last.y;
-    m_Last = mouse;
+    float dx = mouse.x - m_LastMouse.x, dy = mouse.y - m_LastMouse.y;
+    m_LastMouse = mouse;
 
     if (!m_Locked) {
-        const float px = mouse.x - m_Press.x, py = mouse.y - m_Press.y;
+        const float px = mouse.x - m_PressMouse.x, py = mouse.y - m_PressMouse.y;
         const float travelled = std::hypot(px, py);
         if (travelled < UniformLockDistance) return false;
 
-        m_Direction = gl::Vector2f(px / travelled, py / travelled);
+        m_DragDirection = gl::Vector2f(px / travelled, py / travelled);
         m_AnchorAxis = -1;
 
         if (const auto from = Project(camera, screen, center)) {
-            const float length = GizmoLength(camera, center);
+            const float length = HandleLength(camera, center);
             float strongest = 1e-3f;
 
             for (int i = 0; i < 3; ++i) {
                 const auto to = Project(camera, screen, center + Axes[i] * length);
                 if (!to) continue;
 
-                const float score = (to->x - from->x) * m_Direction.x + (to->y - from->y) * m_Direction.y;
+                const float score = (to->x - from->x) * m_DragDirection.x + (to->y - from->y) * m_DragDirection.y;
                 if (std::abs(score) > strongest) {
                     strongest = std::abs(score);
                     m_AnchorAxis = i;
@@ -398,7 +398,7 @@ bool Gizmo::scaleUniform(Scene& scene, const gl::Camera3D& camera, gl::Vector2f 
         dy = py;
     }
 
-    const float pixels = dx * m_Direction.x + dy * m_Direction.y;
+    const float pixels = dx * m_DragDirection.x + dy * m_DragDirection.y;
 
     const bool symmetric = gl::Keyboard::IsKeyPressed(gl::Keyboard::Scancode::LControl);
 
@@ -440,7 +440,7 @@ bool Gizmo::scaleUniform(Scene& scene, const gl::Camera3D& camera, gl::Vector2f 
 }
 
 bool Gizmo::Drag(Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse) {
-    if (!dragging() || !valid(scene)) return false;
+    if (!dragging() || !hasSelection(scene)) return false;
 
     if (m_Uniform) return scaleUniform(scene, camera, screen, mouse);
 
@@ -475,7 +475,7 @@ bool Gizmo::Drag(Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, 
 }
 
 void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f screen, gl::Vector2f mouse) {
-    if (!valid(scene)) return;
+    if (!hasSelection(scene)) return;
 
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
@@ -532,7 +532,7 @@ void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f sc
         }
     }
 
-    if (handles(scene)) {
+    if (hasHandles(scene)) {
         const gl::Vector3f center = m_Axis >= 0 && m_Tool == Tool::Rotate ? m_Pivot : (min + max) * 0.5f;
         const int active = m_Uniform ? UniformHandle
             : m_Axis >= 0 ? m_Axis + (m_Sign < 0 ? 3 : 0)
@@ -540,7 +540,7 @@ void Gizmo::Draw(const Scene& scene, const gl::Camera3D& camera, gl::Vector2f sc
         const bool uniform = active == UniformHandle;
 
         const float distance = std::sqrt((center - camera.GetPosition()).LengthSquared());
-        const float length = GizmoLength(camera, center);
+        const float length = HandleLength(camera, center);
 
         const float radius = m_Tool == Tool::Rotate ? ringRadius(scene, center) : 0.f;
 

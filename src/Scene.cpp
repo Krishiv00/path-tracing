@@ -91,11 +91,11 @@ void FitModel(Model& model, gl::Vector3f anchor, float size) {
     }
 }
 
-static gl::Vector3f Min(gl::Vector3f a, gl::Vector3f b) {
+static gl::Vector3f ComponentMin(gl::Vector3f a, gl::Vector3f b) {
     return {std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)};
 }
 
-static gl::Vector3f Max(gl::Vector3f a, gl::Vector3f b) {
+static gl::Vector3f ComponentMax(gl::Vector3f a, gl::Vector3f b) {
     return {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)};
 }
 
@@ -106,7 +106,7 @@ void Model::Build() {
     items.reserve(Triangles.size());
 
     for (const auto& tri : Triangles) {
-        items.push_back({Min(Min(tri.A, tri.B), tri.C), Max(Max(tri.A, tri.B), tri.C), false});
+        items.push_back({ComponentMin(ComponentMin(tri.A, tri.B), tri.C), ComponentMax(ComponentMax(tri.A, tri.B), tri.C), false});
     }
 
     std::vector<std::uint32_t> order;
@@ -117,9 +117,9 @@ void Model::Build() {
     for (const std::uint32_t i : order) ordered.push_back(Triangles[i]);
     Triangles = std::move(ordered);
 
-    Emissive.clear();
+    EmissiveTriangles.clear();
     for (std::uint32_t i = 0; i < Triangles.size(); ++i) {
-        if (Triangles[i].Mat.Emission > 0.f) Emissive.push_back(i);
+        if (Triangles[i].Mat.Emission > 0.f) EmissiveTriangles.push_back(i);
     }
 
     m_BoundsKey = m_RadiusKey = glm::mat4(0.f);
@@ -172,8 +172,8 @@ void Model::Bounds(gl::Vector3f& min, gl::Vector3f& max) const {
                 return lo.x < m_Min.x || lo.y < m_Min.y || lo.z < m_Min.z || hi.x > m_Max.x || hi.y > m_Max.y || hi.z > m_Max.z;
             },
             [this](gl::Vector3f p) {
-                m_Min = Min(m_Min, p);
-                m_Max = Max(m_Max, p);
+                m_Min = ComponentMin(m_Min, p);
+                m_Max = ComponentMax(m_Max, p);
             });
 
         m_BoundsKey = Transform;
@@ -183,7 +183,7 @@ void Model::Bounds(gl::Vector3f& min, gl::Vector3f& max) const {
     max = m_Max;
 }
 
-float Model::Radius(gl::Vector3f center) const {
+float Model::BoundingRadius(gl::Vector3f center) const {
     if (m_RadiusKey != Transform || m_RadiusCenter != center) {
         float farthest = 0.f;
 

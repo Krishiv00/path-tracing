@@ -66,13 +66,13 @@ public:
     glm::mat4 Transform{1.f};
 
     std::vector<BvhNode> Nodes;
-    std::vector<std::uint32_t> Emissive;
+    std::vector<std::uint32_t> EmissiveTriangles;
 
     void Build();
 
     void Bounds(gl::Vector3f& min, gl::Vector3f& max) const;
 
-    float Radius(gl::Vector3f center) const;
+    float BoundingRadius(gl::Vector3f center) const;
 
     bool Raycast(gl::Vector3f origin, gl::Vector3f direction, float& t) const;
 };

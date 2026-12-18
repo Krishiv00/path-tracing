@@ -87,11 +87,11 @@ layout(std430, binding = 5) readonly buffer EmitterBuffer {
 
 uniform int u_Width;
 uniform int u_Height;
-uniform int u_Frame;
+uniform int u_Samples;
 uniform int u_Bounces;
 uniform int u_Sky;
 uniform int u_HasGeometry;
-uniform int u_SphereMaterials;
+uniform int u_SphereMaterialBase;
 uniform int u_TopRoot;
 uniform int u_EmitterCount;
 uniform float u_TotalPower;
@@ -194,7 +194,7 @@ float BoxDistance(vec3 boxMin, vec3 boxMax, vec3 origin, vec3 invDirection, floa
     return near <= far && near < closest ? near : MaxDistance;
 }
 
-vec3 Inverse(vec3 direction) {
+vec3 SafeInverse(vec3 direction) {
     return 1.0 / mix(direction, vec3(1e-12), equal(direction, vec3(0.0)));
 }
 
@@ -224,7 +224,7 @@ bool Descend(vec3 origin, vec3 invDirection, float closest, inout uint ref, inou
 }
 
 void TraverseModel(Ray ray, uint instance, inout HitInfo hit, bool anyHit) {
-    const vec3 invDirection = Inverse(ray.Direction);
+    const vec3 invDirection = SafeInverse(ray.Direction);
     uint ref = u_Instances[instance].Root;
 
     uint stack[StackSize];
@@ -267,7 +267,7 @@ void TraverseModel(Ray ray, uint instance, inout HitInfo hit, bool anyHit) {
 void Traverse(Ray ray, inout HitInfo hit, bool anyHit) {
     if (u_HasGeometry == 0) return;
 
-    const vec3 invDirection = Inverse(ray.Direction);
+    const vec3 invDirection = SafeInverse(ray.Direction);
 
     uint stack[StackSize];
     float entry[StackSize];
@@ -332,7 +332,7 @@ HitInfo Intersect(Ray ray) {
         if (hit.IsSphere) {
             const Sphere sphere = u_Spheres[hit.Index];
             hit.Normal = (hit.Point - sphere.Origin) / sphere.Radius;
-            hit.Mat = u_Materials[uint(u_SphereMaterials) + hit.Index];
+            hit.Mat = u_Materials[uint(u_SphereMaterialBase) + hit.Index];
         }
 
         else {
@@ -382,7 +382,7 @@ float LightWeight(Emitter emitter, vec3 point, vec3 normal) {
     return emitter.Normal.w * facing * receiving / distanceSquared;
 }
 
-float HitChance(vec3 point, vec3 normal, HitInfo hit) {
+float HitPickChance(vec3 point, vec3 normal, HitInfo hit) {
     if (u_EmitterCount > WeightedLimit) {
         if (!hit.IsSphere) return PowerDensity(hit.Mat);
 
@@ -552,7 +552,7 @@ vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
         if (hit.Mat.Emission > 0.0) {
             float weight = 1.0;
 
-            const float chance = bsdfPdf > 0.0 ? HitChance(origin, normal, hit) : 0.0;
+            const float chance = bsdfPdf > 0.0 ? HitPickChance(origin, normal, hit) : 0.0;
 
             if (chance > 0.0) {
                 const float lightPdf = hit.IsSphere
@@ -580,7 +580,7 @@ void main() {
     if (pixel.x >= uint(u_Width) || pixel.y >= uint(u_Height)) return;
 
     const uint index = pixel.y * uint(u_Width) + pixel.x;
-    uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Frame))));
+    uint seed = Hash(pixel.x + Hash(pixel.y + Hash(uint(u_Samples))));
 
     // subpixel jitter for anti-aliasing
     const vec2 jitter = vec2(RandomFloat(seed), RandomFloat(seed));
@@ -592,7 +592,7 @@ void main() {
         ? primary.Mat.Color * TracePath(cameraRay, primary, seed)
         : SkyColor(cameraRay.Direction);
 
-    if (u_Frame > 0) color = mix(u_Accumulation[index].rgb, color, 1.0 / float(u_Frame + 1));
+    if (u_Samples > 0) color = mix(u_Accumulation[index].rgb, color, 1.0 / float(u_Samples + 1));
 
     u_Accumulation[index] = vec4(color, 1.0);
 }

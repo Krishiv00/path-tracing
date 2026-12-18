@@ -79,7 +79,7 @@ private:
         bool Valid = false;
     };
 
-    std::vector<std::uint32_t> m_Roots;
+    std::vector<std::uint32_t> m_ModelRoots;
     std::vector<ModelEmitters> m_ModelEmitters;
     std::uint32_t m_TopRoot = 0;
     std::size_t m_PaletteCount = 0;
@@ -95,15 +95,15 @@ private:
 
     gl::Vector3f m_LastPosition, m_LastForward;
     gl::Angle m_LastFov;
-    gl::Clock m_StillClock;
-    int m_Frame = 0;
+    gl::Clock m_ChangeClock;
+    int m_Samples = 0;
 
     int m_Width = 0, m_Height = 0;
 
 public:
     virtual void SetSky(bool enabled) override {
         m_SkyEnabled = enabled;
-        m_StillClock.Restart();
+        m_ChangeClock.Restart();
     }
 
     virtual bool LoadScene(const Scene& scene) override;

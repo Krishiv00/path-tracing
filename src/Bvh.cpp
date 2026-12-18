@@ -120,7 +120,7 @@ struct BvhBuilder {
 
             if (middle == begin || middle == end) {
                 Nodes[node].First = first;
-                Nodes[node].Count = count | (begin->IsSphere ? SphereFlag : 0u);
+                Nodes[node].Count = count | (begin->IsSphere ? SphereCountFlag : 0u);
                 return;
             }
         }
@@ -220,14 +220,14 @@ std::uint32_t PackWideBvh(const std::vector<BvhNode>& nodes, std::uint32_t leafB
         const BvhNode& node = nodes[i];
         if (node.Count == 0) return slot[i];
 
-        const std::uint32_t count = node.Count & ~SphereFlag;
+        const std::uint32_t count = node.Count & ~SphereCountFlag;
 
         if (count == 0 || count > RefCountMax || node.First + leafBase >= RefIndexLimit) {
             std::fprintf(stderr, "[BVH] leaf does not fit the GPU reference format (count %u, first %u)\n", count, node.First + leafBase);
             std::abort();
         }
 
-        return RefLeaf | ((node.Count & SphereFlag) ? RefSphere : 0u) | (count << RefCountShift) | (node.First + leafBase);
+        return RefLeaf | ((node.Count & SphereCountFlag) ? RefSphere : 0u) | (count << RefCountShift) | (node.First + leafBase);
         };
 
     out.resize(base + interior);

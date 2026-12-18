@@ -139,7 +139,7 @@ void Rasterizer::UpdateTransforms(const Scene& scene) {
         gl::Vector3f center, color, direction;
         float area = 0.f;
 
-        for (const std::uint32_t i : model.Emissive) {
+        for (const std::uint32_t i : model.EmissiveTriangles) {
             const Triangle& tri = model.Triangles[i];
             const gl::Vector3f a = TransformPoint(model.Transform, tri.A);
             const gl::Vector3f b = TransformPoint(model.Transform, tri.B);
@@ -270,7 +270,7 @@ bool PathTracer::LoadScene(const Scene& scene) {
     if (!m_TraceShader.LoadFromFile("Resources/Shaders/path/trace.comp")) return false;
 
     if (!m_PresentShader.LoadFromFile(
-        "Resources/Shaders/path/base.vert",
+        "Resources/Shaders/path/present.vert",
         "Resources/Shaders/path/present.frag"
     )) return false;
 
@@ -347,13 +347,13 @@ void PathTracer::UpdateScene(const Scene& scene) {
     triangles.reserve(triangleTotal);
     MaterialPalette palette;
 
-    m_Roots.clear();
+    m_ModelRoots.clear();
     m_ModelEmitters.clear();
 
     for (const auto& model : scene.Models) {
         const std::uint32_t triangleBase = static_cast<std::uint32_t>(triangles.size());
 
-        m_Roots.push_back(PackWideBvh(model.Nodes, triangleBase, nodes));
+        m_ModelRoots.push_back(PackWideBvh(model.Nodes, triangleBase, nodes));
 
         for (const auto& tri : model.Triangles) {
             triangles.push_back({tri.A, palette.Index(tri.Mat), tri.B - tri.A, 0.f, tri.C - tri.A, 0.f});
@@ -361,9 +361,9 @@ void PathTracer::UpdateScene(const Scene& scene) {
 
         ModelEmitters& emitters = m_ModelEmitters.emplace_back();
         emitters.Id = model.Id;
-        emitters.Records.reserve(model.Emissive.size());
+        emitters.Records.reserve(model.EmissiveTriangles.size());
 
-        for (const std::uint32_t i : model.Emissive) {
+        for (const std::uint32_t i : model.EmissiveTriangles) {
             emitters.Records.push_back({triangleBase + i, palette.Index(model.Triangles[i].Mat)});
         }
     }
@@ -380,7 +380,7 @@ void PathTracer::UpdateScene(const Scene& scene) {
 }
 
 template<typename T>
-static void Store(gl::SSBO& buffer, const std::vector<T>& data) {
+static void UploadOrUpdate(gl::SSBO& buffer, const std::vector<T>& data) {
     const std::size_t bytes = data.size() * sizeof(T);
 
     if (bytes > 0 && bytes == buffer.GetSize()) buffer.Update(data.data(), bytes);
@@ -463,7 +463,7 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
             cache.Shapes.resize(cache.Records.size());
 
             for (std::size_t r = 0; r < cache.Records.size(); ++r) {
-                const Triangle& tri = model.Triangles[model.Emissive[r]];
+                const Triangle& tri = model.Triangles[model.EmissiveTriangles[r]];
                 const gl::Vector3f cross = TransformVector(model.Transform, tri.B - tri.A).Cross(TransformVector(model.Transform, tri.C - tri.A));
 
                 const float length = std::sqrt(cross.LengthSquared());
@@ -487,7 +487,7 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
             addEmitter(instance, cache.Records[r].Triangle, cache.Records[r].Material, shape);
         }
 
-        instances.push_back({model.Transform, glm::inverse(model.Transform), m_Roots[index]});
+        instances.push_back({model.Transform, glm::inverse(model.Transform), m_ModelRoots[index]});
     }
 
     for (GpuEmitter& emitter : emitters) emitter.Cdf /= totalPower;
@@ -501,17 +501,17 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
         m_MaterialBuffer.Update(sphereMaterials.data(), sphereMaterials.size() * sizeof(GpuMaterial), m_PaletteCount * sizeof(GpuMaterial));
     }
 
-    Store(m_SphereBuffer, spheres);
-    Store(m_InstanceBuffer, instances);
-    Store(m_EmitterBuffer, emitters);
+    UploadOrUpdate(m_SphereBuffer, spheres);
+    UploadOrUpdate(m_InstanceBuffer, instances);
+    UploadOrUpdate(m_EmitterBuffer, emitters);
 
-    m_StillClock.Restart(); // restart accumulation
+    m_ChangeClock.Restart(); // restart accumulation
 }
 
 void PathTracer::resizeBuffers(int width, int height) {
     m_Width = width;
     m_Height = height;
-    m_Frame = 0;
+    m_Samples = 0;
 
     const std::size_t pixels = static_cast<std::size_t>(width) * height;
 
@@ -544,15 +544,15 @@ void PathTracer::Render(const gl::Camera3D camera) {
         m_LastPosition = camera.GetPosition();
         m_LastForward = camera.GetForward();
         m_LastFov = camera.GetFov();
-        m_StillClock.Restart();
+        m_ChangeClock.Restart();
     }
 
-    const bool moving = m_StillClock.GetElapsedTime() < SettleTime;
-    if (moving) m_Frame = 0;
+    const bool moving = m_ChangeClock.GetElapsedTime() < SettleTime;
+    if (moving) m_Samples = 0;
 
     m_AccumulationBuffer.Bind();
 
-    if (m_Frame >= MaxSamples) {
+    if (m_Samples >= MaxSamples) {
         present(width);
         return;
     }
@@ -571,14 +571,14 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_TraceShader.SetUniform<float>("u_Camera.Aspect", camera.GetAspect());
     m_TraceShader.SetUniform<float>("u_Camera.Scale", std::tan(camera.GetFov().AsRadians() * 0.5f));
 
-    m_TraceShader.SetUniform<int>("u_Frame", m_Frame);
+    m_TraceShader.SetUniform<int>("u_Samples", m_Samples);
     m_TraceShader.SetUniform<int>("u_Bounces", moving ? MovingBounces : StillBounces);
     m_TraceShader.SetUniform<int>("u_Width", width);
     m_TraceShader.SetUniform<int>("u_Height", height);
     m_TraceShader.SetUniform<int>("u_Sky", m_SkyEnabled);
 
     m_TraceShader.SetUniform<int>("u_HasGeometry", m_HasGeometry);
-    m_TraceShader.SetUniform<int>("u_SphereMaterials", static_cast<int>(m_PaletteCount));
+    m_TraceShader.SetUniform<int>("u_SphereMaterialBase", static_cast<int>(m_PaletteCount));
     m_TraceShader.SetUniform<int>("u_TopRoot", static_cast<int>(m_TopRoot));
     m_TraceShader.SetUniform<int>("u_EmitterCount", static_cast<int>(m_EmitterCount));
     m_TraceShader.SetUniform<float>("u_TotalPower", std::max(m_TotalPower, 1e-8f));
@@ -587,7 +587,7 @@ void PathTracer::Render(const gl::Camera3D camera) {
 
     gl::Barrier(gl::BarrierType::Storage);
 
-    if (!moving) ++m_Frame;
+    if (!moving) ++m_Samples;
 
     present(width);
 }
