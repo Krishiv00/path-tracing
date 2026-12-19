@@ -8,17 +8,30 @@
 
 #include <glm/glm.hpp>
 
+#include "GLIM/System/Vector2.hpp"
 #include "GLIM/System/Vector3.hpp"
+
+constexpr std::uint32_t NoTexture = 0xFFFFFFFFu;
 
 struct Material {
     gl::Vector3f Color;
     float Emission = 0.f;
     float Roughness = 1.f;
+    float Metallic = 0.f;
+    float Transmission = 0.f;
+    float Ior = 1.5f;
+
+    std::uint32_t DiffuseMap = NoTexture;
+    std::uint32_t RoughnessMap = NoTexture;
+    std::uint32_t MetallicMap = NoTexture;
+    std::uint32_t NormalMap = NoTexture;
 };
 
 struct Triangle {
     gl::Vector3f A, B, C;
     Material Mat;
+    gl::Vector3f NA, NB, NC;
+    gl::Vector2f TA, TB, TC;
 };
 
 struct Sphere {
@@ -77,10 +90,21 @@ public:
     bool Raycast(gl::Vector3f origin, gl::Vector3f direction, float& t) const;
 };
 
+struct TextureSource {
+    std::filesystem::path Path;
+    bool Normal = false;
+};
+
+struct TextureLibrary {
+    std::vector<TextureSource> Sources;
+    std::uint32_t Add(const std::filesystem::path& path, bool normal);
+};
+
 struct Scene {
     std::vector<Model> Models;
     std::vector<Sphere> Spheres;
+    TextureLibrary Textures;
 };
 
-extern bool LoadModel(const std::filesystem::path& filepath, Model& model);
+extern bool LoadModel(const std::filesystem::path& filepath, Model& model, TextureLibrary& textures);
 extern void FitModel(Model& model, gl::Vector3f anchor, float size);

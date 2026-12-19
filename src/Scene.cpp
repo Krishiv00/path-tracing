@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include <thread>
@@ -8,15 +9,65 @@
 
 #include "GLIM/System/Clock.hpp"
 
+#include <vector>
+
 #include "Bvh.hpp"
 #include "Scene.hpp"
 
 constexpr float EmissionScale = 10.f;
-constexpr float MinShininess = 100.f;
 constexpr float MaxShininess = 1000.f;
 constexpr float DefaultColor = 0.8f;
+constexpr float DefaultIor = 1.5f;
 
-static Material ConvertMaterial(const gl::Model::Material* source) {
+std::uint32_t TextureLibrary::Add(const std::filesystem::path& path, bool normal) {
+    if (path.empty()) return NoTexture;
+
+    for (std::uint32_t i = 0; i < Sources.size(); ++i) {
+        if (Sources[i].Path == path && Sources[i].Normal == normal) return i;
+    }
+
+    Sources.push_back({path, normal});
+    return static_cast<std::uint32_t>(Sources.size() - 1);
+}
+
+static std::string Lower(std::string text) {
+    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+static std::filesystem::path FindTexture(const std::filesystem::path& path, const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+
+    if (path.empty() || fs::is_regular_file(path, error)) return path;
+
+    const std::string name = Lower(path.filename().string());
+    const std::string stem = Lower(path.stem().string());
+
+    std::vector<std::string> formats{".png", ".jpg", ".jpeg", ".tga", ".bmp"};
+    std::filesystem::path stemMatch;
+
+    int visited = 0;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end; !error && it != end && visited < 20000; it.increment(error), ++visited) {
+        if (!it->is_regular_file(error)) continue;
+
+        const std::string candidate = Lower(it->path().filename().string());
+        if (candidate == name) return it->path();
+
+        if (stemMatch.empty() && Lower(it->path().stem().string()) == stem && std::find(formats.begin(), formats.end(), Lower(it->path().extension().string())) != formats.end()) {
+            stemMatch = it->path();
+        }
+    }
+
+    if (stemMatch.empty()) std::fprintf(stderr, "[TEXTURE WARNING] %s not found near the model\n", path.string().c_str());
+    return stemMatch;
+}
+
+static Material ConvertMaterial(const gl::Model::Material* source, TextureLibrary& textures, const std::filesystem::path& root) {
+    auto addMap = [&](const std::filesystem::path& path, bool normal) {
+        return textures.Add(FindTexture(path, root), normal);
+        };
+
     Material material;
     material.Color = {DefaultColor, DefaultColor, DefaultColor};
 
@@ -24,29 +75,39 @@ static Material ConvertMaterial(const gl::Model::Material* source) {
     const gl::Model::Material& file = *source;
 
     material.Color = file.Diffuse;
+    material.Transmission = std::clamp(1.f - file.Opacity, 0.f, 1.f);
+    material.Ior = file.IndexOfRefraction > 1.f ? file.IndexOfRefraction : DefaultIor;
+
+    material.DiffuseMap = addMap(file.DiffuseMap, false);
+    material.RoughnessMap = addMap(file.RoughnessMap, false);
+    material.MetallicMap = addMap(file.MetallicMap, false);
+
+    material.NormalMap = addMap(file.NormalMap.empty() ? file.BumpMap : file.NormalMap, true);
 
     const float glow = std::max({file.Emission.x, file.Emission.y, file.Emission.z});
+    const bool black = std::max({material.Color.x, material.Color.y, material.Color.z}) <= 0.f;
 
     if (glow > 0.f) {
         material.Color = file.Emission * (1.f / glow);
         material.Emission = glow * EmissionScale;
+        material.DiffuseMap = NoTexture;
     }
 
-    if (file.Roughness) {
-        material.Roughness = std::clamp(*file.Roughness, 0.f, 1.f);
+    else if (black && (material.DiffuseMap != NoTexture || material.Transmission > 0.f)) {
+        material.Color = {1.f, 1.f, 1.f};
     }
 
-    else {
-        const float tint = (file.Specular.x + file.Specular.y + file.Specular.z) / 3.f;
-        const float gloss = std::clamp((file.Shininess - MinShininess) / (MaxShininess - MinShininess), 0.f, 1.f);
+    if (file.Roughness) material.Roughness = std::clamp(*file.Roughness, 0.f, 1.f);
+    else if (material.RoughnessMap != NoTexture) material.Roughness = 1.f;
+    else material.Roughness = 1.f - std::sqrt(std::clamp(file.Shininess / MaxShininess, 0.f, 1.f));
 
-        material.Roughness = std::clamp(1.f - tint * gloss, 0.f, 1.f);
-    }
+    if (file.Metallic) material.Metallic = std::clamp(*file.Metallic, 0.f, 1.f);
+    else if (material.MetallicMap != NoTexture) material.Metallic = 1.f;
 
     return material;
 }
 
-bool LoadModel(const std::filesystem::path& filepath, Model& model) {
+bool LoadModel(const std::filesystem::path& filepath, Model& model, TextureLibrary& textures) {
     gl::Model source;
     if (!source.LoadFromFile(filepath)) return false;
 
@@ -54,14 +115,18 @@ bool LoadModel(const std::filesystem::path& filepath, Model& model) {
     model.Triangles.reserve(source.GetTriangleCount());
 
     for (const auto& mesh : source.GetMeshes()) {
-        const Material material = ConvertMaterial(source.GetMaterial(mesh));
+        const Material material = ConvertMaterial(source.GetMaterial(mesh), textures, filepath.has_parent_path() ? filepath.parent_path() : std::filesystem::path("."));
 
         for (std::size_t i = 0; i + 2 < mesh.Indices.size(); i += 3) {
             const auto& a = mesh.Vertices[mesh.Indices[i]];
             const auto& b = mesh.Vertices[mesh.Indices[i + 1]];
             const auto& c = mesh.Vertices[mesh.Indices[i + 2]];
 
-            model.Triangles.push_back({a.Position, b.Position, c.Position, material});
+            model.Triangles.push_back({
+                a.Position, b.Position, c.Position, material,
+                a.Normal, b.Normal, c.Normal,
+                a.TexCoord, b.TexCoord, c.TexCoord
+            });
         }
     }
 

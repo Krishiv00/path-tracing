@@ -8,6 +8,11 @@
 #include "Bvh.hpp"
 #include "Render.hpp"
 
+constexpr int TextureSize = 1024;
+constexpr GLuint TextureUnit = 7;
+
+static void BuildTextureArray(const TextureLibrary& library, GLuint& array, std::vector<std::uint32_t>& layers);
+
 #pragma region Rasterization
 
 static void BuildUnitSphere(gl::VertexArray& mesh) {
@@ -79,6 +84,7 @@ bool Rasterizer::LoadScene(const Scene& scene) {
     m_Spheres.PushInstanceLayout<float>(1); // a_Radius
     m_Spheres.PushInstanceLayout<float>(3); // a_Color
     m_Spheres.PushInstanceLayout<float>(1); // a_Emissive
+    m_Spheres.PushInstanceLayout<float>(4); // a_Params
 
     BuildUnitSphere(m_Spheres);
 
@@ -87,7 +93,17 @@ bool Rasterizer::LoadScene(const Scene& scene) {
     return true;
 }
 
+Rasterizer::~Rasterizer() {
+    if (m_TextureArray) glDeleteTextures(1, &m_TextureArray);
+}
+
 void Rasterizer::UpdateScene(const Scene& scene) {
+    BuildTextureArray(scene.Textures, m_TextureArray, m_Layers);
+
+    auto layer = [&](std::uint32_t map) {
+        return map < m_Layers.size() && m_Layers[map] != NoTexture ? static_cast<float>(m_Layers[map]) : -1.f;
+    };
+
     std::unordered_map<std::uint32_t, gl::VertexArray> previous;
     for (std::size_t i = 0; i < m_Models.size(); ++i) previous.emplace(m_ModelIds[i], std::move(m_Models[i]));
 
@@ -109,18 +125,30 @@ void Rasterizer::UpdateScene(const Scene& scene) {
         mesh.PushLayout<float>(3); // a_Normal
         mesh.PushLayout<float>(3); // a_Color
         mesh.PushLayout<float>(1); // a_Emissive
+        mesh.PushLayout<float>(2); // a_UV
+        mesh.PushLayout<float>(4); // a_Params: roughness, metallic, transmission, ior
+        mesh.PushLayout<float>(4); // a_Layers: diffuse, roughness, metallic, normal
 
         for (const auto& tri : model.Triangles) {
-            const gl::Vector3f normal = FaceNormal(tri);
+            const gl::Vector3f face = FaceNormal(tri);
+            auto smooth = [&](gl::Vector3f n) { return n.LengthSquared() > 1e-8f ? n : face; };
 
-            const bool isLight = tri.Mat.Emission > 0.f;
-            const gl::Vector3f surface = isLight ? tri.Mat.Color * tri.Mat.Emission : tri.Mat.Color;
+            const Material& mat = tri.Mat;
+            const bool isLight = mat.Emission > 0.f;
+            const gl::Vector3f surface = isLight ? mat.Color * mat.Emission : mat.Color;
+            const float emissive = isLight ? 1.f : 0.f;
 
-            mesh.Append(
-                tri.A, normal, surface, isLight ? 1.f : 0.f,
-                tri.B, normal, surface, isLight ? 1.f : 0.f,
-                tri.C, normal, surface, isLight ? 1.f : 0.f
-            );
+            auto vertex = [&](gl::Vector3f position, gl::Vector3f normal, gl::Vector2f uv) {
+                mesh.Append(
+                    position, smooth(normal), surface, emissive, uv,
+                    mat.Roughness, mat.Metallic, mat.Transmission, mat.Ior,
+                    layer(mat.DiffuseMap), layer(mat.RoughnessMap), layer(mat.MetallicMap), layer(mat.NormalMap)
+                );
+            };
+
+            vertex(tri.A, tri.NA, tri.TA);
+            vertex(tri.B, tri.NB, tri.TB);
+            vertex(tri.C, tri.NC, tri.TC);
         }
     }
 
@@ -157,12 +185,11 @@ void Rasterizer::UpdateTransforms(const Scene& scene) {
         if (area <= 0.f) continue;
 
         constexpr float Pi = 3.14159265f;
-        constexpr float TriangleLightBoost = 3.f;
         const float facing = std::sqrt(direction.LengthSquared());
         const bool flat = facing > 0.9f * area;
 
         lights.push_back({
-            center * (1.f / area), TriangleLightBoost * area / (flat ? Pi : 4.f * Pi),
+            center * (1.f / area), area / (flat ? Pi : 4.f * Pi),
             color * (1.f / area), 0.f,
             flat ? direction * (1.f / facing) : gl::Vector3f(), 0.f
         });
@@ -174,7 +201,10 @@ void Rasterizer::UpdateTransforms(const Scene& scene) {
         const bool isLight = sphere.Mat.Emission > 0.f;
         const gl::Vector3f color = isLight ? sphere.Mat.Color * sphere.Mat.Emission : sphere.Mat.Color;
 
-        m_Spheres.AppendInstance(sphere.Origin, sphere.Radius, color, isLight ? 1.f : 0.f);
+        m_Spheres.AppendInstance(
+            sphere.Origin, sphere.Radius, color, isLight ? 1.f : 0.f,
+            sphere.Mat.Roughness, sphere.Mat.Metallic, sphere.Mat.Transmission, sphere.Mat.Ior
+        );
 
         if (isLight) lights.push_back({sphere.Origin, sphere.Radius * sphere.Radius, color, 0.f, gl::Vector3f(), 0.f});
     }
@@ -197,31 +227,51 @@ void Rasterizer::Render(const gl::Camera3D camera) {
     }
 
     m_LightBuffer.Bind();
+    glBindTextureUnit(TextureUnit, m_TextureArray);
 
-    if (!m_Models.empty()) {
-        m_Shader.SetUniform("u_Camera", camera);
-        m_Shader.SetUniform<int>("u_LightCount", m_LightCount);
-        m_Shader.SetUniform<int>("u_Sky", m_SkyEnabled);
-
-        const GLboolean culling = glIsEnabled(GL_CULL_FACE);
-        glDisable(GL_CULL_FACE);
-
-        for (std::size_t i = 0; i < m_Models.size(); ++i) {
-            if (m_Models[i].GetVertexCount() == 0) continue;
-
-            m_Shader.SetUniform<glm::mat4>("u_Model", m_Transforms[i]);
-            m_Shader.SetUniform<glm::mat4>("u_NormalMatrix", m_NormalMatrices[i]);
-            m_Models[i].Draw();
+    // opaque surfaces first, then see-through ones blended on top
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
         }
 
-        if (culling) glEnable(GL_CULL_FACE);
-    }
+        auto setup = [&](gl::Shader& shader) {
+            shader.SetUniform("u_Camera", camera);
+            shader.SetUniform<gl::Vector3f>("u_CameraPosition", camera.GetPosition());
+            shader.SetUniform<int>("u_LightCount", m_LightCount);
+            shader.SetUniform<int>("u_Sky", m_SkyEnabled);
+            shader.SetUniform<int>("u_Pass", pass);
+            shader.SetUniform<int>("u_Textures", static_cast<int>(TextureUnit));
+        };
 
-    if (m_Spheres.GetInstanceCount() > 0) {
-        m_SphereShader.SetUniform("u_Camera", camera);
-        m_SphereShader.SetUniform<int>("u_LightCount", m_LightCount);
-        m_SphereShader.SetUniform<int>("u_Sky", m_SkyEnabled);
-        m_Spheres.DrawInstanced();
+        if (!m_Models.empty()) {
+            setup(m_Shader);
+
+            const GLboolean culling = glIsEnabled(GL_CULL_FACE);
+            glDisable(GL_CULL_FACE);
+
+            for (std::size_t i = 0; i < m_Models.size(); ++i) {
+                if (m_Models[i].GetVertexCount() == 0) continue;
+
+                m_Shader.SetUniform<glm::mat4>("u_Model", m_Transforms[i]);
+                m_Shader.SetUniform<glm::mat4>("u_NormalMatrix", m_NormalMatrices[i]);
+                m_Models[i].Draw();
+            }
+
+            if (culling) glEnable(GL_CULL_FACE);
+        }
+
+        if (m_Spheres.GetInstanceCount() > 0) {
+            setup(m_SphereShader);
+            m_Spheres.DrawInstanced();
+        }
+
+        if (pass == 1) {
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+        }
     }
 }
 
@@ -229,7 +279,15 @@ void Rasterizer::Render(const gl::Camera3D camera) {
 
 struct GpuMaterial {
     gl::Vector3f Color; float Emission;
-    float Roughness; float _pad0[3];
+    float Roughness, Metallic, Transmission, Ior;
+    std::uint32_t DiffuseMap, RoughnessMap, MetallicMap, NormalMap;
+};
+
+struct GpuShading {
+    gl::Vector3f NormalA; float UA;
+    gl::Vector3f NormalB; float UB;
+    gl::Vector3f NormalC; float UC;
+    float VA, VB, VC, _pad0;
 };
 
 struct GpuTriangle {
@@ -261,6 +319,7 @@ struct GpuEmitter {
 constexpr std::uint32_t SphereEmitter = 0xFFFFFFFFu;
 
 static_assert(sizeof(GpuMaterial) % 16 == 0);
+static_assert(sizeof(GpuShading) % 16 == 0);
 static_assert(sizeof(GpuTriangle) % 16 == 0);
 static_assert(sizeof(GpuSphere) % 16 == 0);
 static_assert(sizeof(GpuInstance) % 16 == 0);
@@ -281,14 +340,25 @@ bool PathTracer::LoadScene(const Scene& scene) {
     return true;
 }
 
+static GpuMaterial ToGpu(const Material& m, const std::vector<std::uint32_t>& layers) {
+    auto layer = [&](std::uint32_t map) { return map < layers.size() ? layers[map] : NoTexture; };
+
+    return {
+        m.Color, m.Emission,
+        m.Roughness, m.Metallic, m.Transmission, m.Ior,
+        layer(m.DiffuseMap), layer(m.RoughnessMap), layer(m.MetallicMap), layer(m.NormalMap)
+    };
+}
+
 class MaterialPalette {
 private:
-    struct Key {
-        std::uint32_t Bits[5];
+    static constexpr std::size_t Words = sizeof(GpuMaterial) / sizeof(std::uint32_t);
 
-        explicit Key(const Material& m) {
-            const float values[5] = {m.Color.x, m.Color.y, m.Color.z, m.Emission, m.Roughness};
-            std::memcpy(Bits, values, sizeof(Bits));
+    struct Key {
+        std::uint32_t Bits[Words];
+
+        explicit Key(const GpuMaterial& m) {
+            std::memcpy(Bits, &m, sizeof(Bits));
         }
 
         bool operator==(const Key& other) const {
@@ -309,18 +379,22 @@ private:
         }
     };
 
+    const std::vector<std::uint32_t>& m_Layers;
     std::vector<GpuMaterial> m_Entries;
     std::unordered_map<Key, std::uint32_t, KeyHash> m_Lookup;
-    Key m_LastKey{Material{}};
+    Key m_LastKey{GpuMaterial{}};
     std::uint32_t m_Last = 0xFFFFFFFFu;
 
 public:
+    explicit MaterialPalette(const std::vector<std::uint32_t>& layers) : m_Layers(layers) {}
+
     std::uint32_t Index(const Material& material) {
-        const Key key(material);
+        const GpuMaterial gpu = ToGpu(material, m_Layers);
+        const Key key(gpu);
         if (m_Last != 0xFFFFFFFFu && key == m_LastKey) return m_Last;
 
         const auto [it, added] = m_Lookup.try_emplace(key, static_cast<std::uint32_t>(m_Entries.size()));
-        if (added) m_Entries.push_back({material.Color, material.Emission, material.Roughness});
+        if (added) m_Entries.push_back(gpu);
 
         m_LastKey = key;
         return m_Last = it->second;
@@ -330,6 +404,119 @@ public:
         return std::move(m_Entries);
     }
 };
+
+static bool ReadLayer(const TextureSource& source, std::vector<std::uint8_t>& layer) {
+    gl::Texture texture;
+    if (!texture.LoadFromFile(source.Path)) return false;
+
+    const GLuint id = texture.GetId();
+
+    GLint width = 0, height = 0, format = 0;
+    glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    if (width <= 0 || height <= 0) return false;
+
+    GLint level = 0;
+    while ((std::max(width, height) >> (level + 1)) >= TextureSize) ++level;
+
+    GLint levelWidth = 0, levelHeight = 0;
+    glGetTextureLevelParameteriv(id, level, GL_TEXTURE_WIDTH, &levelWidth);
+    glGetTextureLevelParameteriv(id, level, GL_TEXTURE_HEIGHT, &levelHeight);
+
+    if (levelWidth <= 0 || levelHeight <= 0) {
+        level = 0;
+        levelWidth = width;
+        levelHeight = height;
+    }
+
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(levelWidth) * levelHeight * 4);
+    glGetTextureImage(id, level, GL_RGBA, GL_UNSIGNED_BYTE, static_cast<GLsizei>(pixels.size()), pixels.data());
+
+    if (format == GL_R8 || format == GL_RG8) {
+        for (std::size_t i = 0; i < pixels.size(); i += 4) pixels[i + 1] = pixels[i + 2] = pixels[i];
+    }
+
+    if (source.Normal) {
+        double red = 0.0, blue = 0.0;
+
+        for (std::size_t i = 0; i < pixels.size(); i += 4) {
+            red += pixels[i];
+            blue += pixels[i + 2];
+        }
+
+        if ((blue - red) / (static_cast<double>(pixels.size() / 4) * 255.0) < 0.15) return false;
+    }
+
+    auto texel = [&](int x, int y, int c) {
+        x = std::clamp(x, 0, levelWidth - 1);
+        y = std::clamp(y, 0, levelHeight - 1);
+        return static_cast<float>(pixels[(static_cast<std::size_t>(y) * levelWidth + x) * 4 + c]);
+    };
+
+    layer.resize(static_cast<std::size_t>(TextureSize) * TextureSize * 4);
+
+    for (int y = 0; y < TextureSize; ++y) {
+        const float fy = (y + 0.5f) * levelHeight / TextureSize - 0.5f;
+        const int y0 = static_cast<int>(std::floor(fy));
+        const float ty = fy - y0;
+
+        for (int x = 0; x < TextureSize; ++x) {
+            const float fx = (x + 0.5f) * levelWidth / TextureSize - 0.5f;
+            const int x0 = static_cast<int>(std::floor(fx));
+            const float tx = fx - x0;
+
+            for (int c = 0; c < 4; ++c) {
+                const float top = texel(x0, y0, c) * (1.f - tx) + texel(x0 + 1, y0, c) * tx;
+                const float bottom = texel(x0, y0 + 1, c) * (1.f - tx) + texel(x0 + 1, y0 + 1, c) * tx;
+
+                layer[(static_cast<std::size_t>(y) * TextureSize + x) * 4 + c] = static_cast<std::uint8_t>(top * (1.f - ty) + bottom * ty + 0.5f);
+            }
+        }
+    }
+
+    return true;
+}
+
+static void BuildTextureArray(const TextureLibrary& library, GLuint& array, std::vector<std::uint32_t>& layerOf) {
+    if (array != 0 && library.Sources.size() == layerOf.size()) return;
+
+    std::vector<std::vector<std::uint8_t>> layers;
+    layerOf.assign(library.Sources.size(), NoTexture);
+
+    for (std::size_t i = 0; i < library.Sources.size(); ++i) {
+        std::vector<std::uint8_t> layer;
+        if (!ReadLayer(library.Sources[i], layer)) {
+            std::fprintf(stderr, "[TEXTURE WARNING] could not use %s\n", library.Sources[i].Path.string().c_str());
+            continue;
+        }
+
+        layerOf[i] = static_cast<std::uint32_t>(layers.size());
+        layers.push_back(std::move(layer));
+    }
+
+    if (array != 0) glDeleteTextures(1, &array);
+
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &array);
+    glTextureStorage3D(array, 1, GL_RGBA8, TextureSize, TextureSize, static_cast<GLsizei>(std::max<std::size_t>(layers.size(), 1)));
+
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        glTextureSubImage3D(array, 0, 0, 0, static_cast<GLint>(i), TextureSize, TextureSize, 1, GL_RGBA, GL_UNSIGNED_BYTE, layers[i].data());
+    }
+
+    glTextureParameteri(array, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(array, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(array, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTextureParameteri(array, GL_TEXTURE_WRAP_T, GL_REPEAT);
+}
+
+void PathTracer::uploadTextures(const TextureLibrary& library) {
+    BuildTextureArray(library, m_TextureArray, m_Layers);
+}
+
+PathTracer::~PathTracer() {
+    if (m_TextureArray != 0) glDeleteTextures(1, &m_TextureArray);
+}
 
 void PathTracer::UpdateScene(const Scene& scene) {
     std::size_t triangleTotal = 0;
@@ -345,7 +532,11 @@ void PathTracer::UpdateScene(const Scene& scene) {
     std::vector<WideNode> nodes(reserved);
     std::vector<GpuTriangle> triangles;
     triangles.reserve(triangleTotal);
-    MaterialPalette palette;
+    std::vector<GpuShading> shading;
+    shading.reserve(triangleTotal);
+
+    uploadTextures(scene.Textures);
+    MaterialPalette palette(m_Layers);
 
     m_ModelRoots.clear();
     m_ModelEmitters.clear();
@@ -357,6 +548,7 @@ void PathTracer::UpdateScene(const Scene& scene) {
 
         for (const auto& tri : model.Triangles) {
             triangles.push_back({tri.A, palette.Index(tri.Mat), tri.B - tri.A, 0.f, tri.C - tri.A, 0.f});
+            shading.push_back({tri.NA, tri.TA.x, tri.NB, tri.TB.x, tri.NC, tri.TC.x, tri.TA.y, tri.TB.y, tri.TC.y, 0.f});
         }
 
         ModelEmitters& emitters = m_ModelEmitters.emplace_back();
@@ -375,6 +567,7 @@ void PathTracer::UpdateScene(const Scene& scene) {
     m_NodeBuffer.Upload(nodes);
     m_TriangleBuffer.Upload(triangles);
     m_MaterialBuffer.Upload(materials);
+    m_ShadingBuffer.Upload(shading);
 
     UpdateTransforms(scene);
 }
@@ -448,7 +641,7 @@ void PathTracer::UpdateTransforms(const Scene& scene) {
             addEmitter(SphereEmitter, index, static_cast<std::uint32_t>(m_PaletteCount) + index, {sphere.Origin, gl::Vector3f(0.f, 0.f, 0.f), area, EmitterPower(sphere.Mat, area)});
 
             spheres.push_back({sphere.Origin, sphere.Radius});
-            sphereMaterials.push_back({sphere.Mat.Color, sphere.Mat.Emission, sphere.Mat.Roughness});
+            sphereMaterials.push_back(ToGpu(sphere.Mat, m_Layers));
             continue;
         }
 
@@ -525,7 +718,7 @@ void PathTracer::present(int width) {
 
 void PathTracer::Render(const gl::Camera3D camera) {
     constexpr int MaxSamples = 4096; // the image has converged, stop tracing
-    constexpr int StillBounces = 4, MovingBounces = 2;
+    constexpr int StillBounces = 6, MovingBounces = 3;
     constexpr float SettleTime = 0.1f;
 
     GLint viewport[4];
@@ -563,6 +756,10 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_MaterialBuffer.Bind();
     m_EmitterBuffer.Bind();
     m_InstanceBuffer.Bind();
+    m_ShadingBuffer.Bind();
+
+    glBindTextureUnit(TextureUnit, m_TextureArray);
+    m_TraceShader.SetUniform<int>("u_Textures", static_cast<int>(TextureUnit));
 
     m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Position", camera.GetPosition());
     m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Forward", camera.GetForward());

@@ -22,6 +22,13 @@ struct Material {
     vec3 Color;
     float Emission;
     float Roughness;
+    float Metallic;
+    float Transmission;
+    float Ior;
+    uint DiffuseMap;
+    uint RoughnessMap;
+    uint MetallicMap;
+    uint NormalMap;
 };
 
 struct Triangle {
@@ -72,6 +79,19 @@ layout(std430, binding = 6) readonly buffer InstanceBuffer {
     Instance u_Instances[];
 };
 
+struct Shading {
+    vec4 NormalA;
+    vec4 NormalB;
+    vec4 NormalC;
+    vec4 V;
+};
+
+layout(std430, binding = 7) readonly buffer ShadingBuffer {
+    Shading u_Shading[];
+};
+
+uniform sampler2DArray u_Textures;
+
 struct Emitter {
     uint Instance;
     uint Index;
@@ -121,19 +141,13 @@ float RandomFloat(inout uint seed) {
     return float(seed) / 4294967295.0;
 }
 
-vec3 RandomUnitVector(inout uint seed) {
-    const float z = 1.0 - 2.0 * RandomFloat(seed);
-    const float phi = 2.0 * Pi * RandomFloat(seed);
-    const float r = sqrt(max(0.0, 1.0 - z * z));
-
-    return vec3(r * cos(phi), r * sin(phi), z);
-}
-
 struct HitInfo {
     bool Hit;
     float Distance;
     vec3 Point;
     vec3 Normal;
+    vec3 Geo;
+    bool Front;
     Material Mat;
     uint Index;
     uint Instance;
@@ -319,6 +333,80 @@ vec3 WorldNormal(uint instance, vec3 normal) {
     return normalize(transpose(mat3(u_Instances[instance].ToLocal)) * normal);
 }
 
+const uint NoMap = 0xFFFFFFFFu;
+
+vec3 SrgbToLinear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+vec4 SampleMap(uint map, vec2 uv) {
+    return textureLod(u_Textures, vec3(uv, float(map)), 0.0);
+}
+
+Material ResolveMaterial(Material material, vec2 uv) {
+    if (material.DiffuseMap != NoMap) material.Color *= SrgbToLinear(SampleMap(material.DiffuseMap, uv).rgb);
+    if (material.RoughnessMap != NoMap) material.Roughness *= SampleMap(material.RoughnessMap, uv).r;
+    if (material.MetallicMap != NoMap) material.Metallic *= SampleMap(material.MetallicMap, uv).r;
+
+    return material;
+}
+
+void ShadeTriangle(Ray ray, inout HitInfo hit) {
+    const Triangle tri = u_Triangles[hit.Index];
+    const Shading shading = u_Shading[hit.Index];
+    const Instance instance = u_Instances[hit.Instance];
+
+    const Ray local = Ray((instance.ToLocal * vec4(ray.Origin, 1.0)).xyz, mat3(instance.ToLocal) * ray.Direction);
+
+    const vec3 p = cross(local.Direction, tri.Edge2.xyz);
+    const vec3 s = local.Origin - tri.A.xyz;
+    const float invDet = 1.0 / dot(tri.Edge1.xyz, p);
+    const float u = dot(s, p) * invDet;
+    const float v = dot(local.Direction, cross(s, tri.Edge1.xyz)) * invDet;
+    const vec3 weights = vec3(1.0 - u - v, u, v);
+
+    const vec2 uv0 = vec2(shading.NormalA.w, shading.V.x);
+    const vec2 uv1 = vec2(shading.NormalB.w, shading.V.y);
+    const vec2 uv2 = vec2(shading.NormalC.w, shading.V.z);
+    const vec2 uv = uv0 * weights.x + uv1 * weights.y + uv2 * weights.z;
+
+    vec3 geo = cross(tri.Edge1.xyz, tri.Edge2.xyz);
+    const vec3 smoothNormal = shading.NormalA.xyz * weights.x + shading.NormalB.xyz * weights.y + shading.NormalC.xyz * weights.z;
+    const bool smoothed = dot(smoothNormal, smoothNormal) > 1e-8;
+
+    if (smoothed && dot(geo, smoothNormal) < 0.0) geo = -geo;
+
+    vec3 normal = WorldNormal(hit.Instance, geo);
+    const vec3 faceNormal = normal;
+    if (smoothed) normal = WorldNormal(hit.Instance, smoothNormal);
+
+    hit.Mat = ResolveMaterial(u_Materials[floatBitsToUint(tri.A.w)], uv);
+
+    if (hit.Mat.NormalMap != NoMap) {
+        const vec2 d1 = uv1 - uv0, d2 = uv2 - uv0;
+        const float det = d1.x * d2.y - d2.x * d1.y;
+
+        if (abs(det) > 1e-12) {
+            const mat3 toWorld = mat3(instance.ToWorld);
+
+            vec3 tangent = toWorld * ((tri.Edge1.xyz * d2.y - tri.Edge2.xyz * d1.y) / det);
+            vec3 bitangent = toWorld * ((tri.Edge2.xyz * d1.x - tri.Edge1.xyz * d2.x) / det);
+
+            tangent -= normal * dot(normal, tangent);
+            bitangent -= normal * dot(normal, bitangent);
+
+            if (dot(tangent, tangent) > 1e-12 && dot(bitangent, bitangent) > 1e-12) {
+                const vec3 map = SampleMap(hit.Mat.NormalMap, uv).xyz * 2.0 - 1.0;
+                normal = normalize(normalize(tangent) * map.x + normalize(bitangent) * map.y + normal * max(map.z, 1e-3));
+            }
+        }
+    }
+
+    hit.Front = dot(faceNormal, ray.Direction) < 0.0;
+    hit.Geo = hit.Front ? faceNormal : -faceNormal;
+    hit.Normal = hit.Front ? normal : -normal;
+}
+
 HitInfo Intersect(Ray ray) {
     HitInfo hit;
     hit.Hit = false;
@@ -331,18 +419,16 @@ HitInfo Intersect(Ray ray) {
 
         if (hit.IsSphere) {
             const Sphere sphere = u_Spheres[hit.Index];
-            hit.Normal = (hit.Point - sphere.Origin) / sphere.Radius;
+            const vec3 outward = (hit.Point - sphere.Origin) / sphere.Radius;
+
             hit.Mat = u_Materials[uint(u_SphereMaterialBase) + hit.Index];
+            hit.Front = dot(outward, ray.Direction) < 0.0;
+            hit.Geo = hit.Normal = hit.Front ? outward : -outward;
         }
 
         else {
-            const Triangle tri = u_Triangles[hit.Index];
-
-            hit.Normal = WorldNormal(hit.Instance, cross(tri.Edge1.xyz, tri.Edge2.xyz));
-            hit.Mat = u_Materials[floatBitsToUint(tri.A.w)];
+            ShadeTriangle(ray, hit);
         }
-
-        if (dot(hit.Normal, ray.Direction) > 0.0) hit.Normal = -hit.Normal;
     }
 
     return hit;
@@ -417,7 +503,229 @@ float TriangleLightPdf(vec3 normal, vec3 direction, float distance, float chance
     return chancePerArea * distance * distance / max(abs(dot(normal, direction)), 1e-8);
 }
 
-vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
+const float MinAlpha = 0.002;
+
+struct Bsdf {
+    vec3 Normal;
+    vec3 Geo;
+    vec3 Tangent;
+    vec3 Bitangent;
+    vec3 Color;
+    float Metallic;
+    float Alpha;
+    float Ior;
+    float F0;
+    float Eta;
+    bool Inside;
+    float NoV;
+    float DiffuseWeight;
+    float TransmitWeight;
+    float PDiffuse;
+    float PReflect;
+    float PTransmit;
+};
+
+float Luminance(vec3 color) {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 Schlick(vec3 f0, float cosine) {
+    const float m = 1.0 - clamp(cosine, 0.0, 1.0);
+    const float m2 = m * m;
+
+    return f0 + (1.0 - f0) * (m2 * m2 * m);
+}
+
+float DielectricFresnel(Bsdf bsdf, float cosine) {
+    if (bsdf.Inside) {
+        const float sin2 = bsdf.Ior * bsdf.Ior * (1.0 - cosine * cosine);
+        if (sin2 >= 1.0) return 1.0;
+
+        cosine = sqrt(1.0 - sin2);
+    }
+
+    return Schlick(vec3(bsdf.F0), cosine).x;
+}
+
+vec3 ReflectFresnel(Bsdf bsdf, float cosine) {
+    return mix(vec3(DielectricFresnel(bsdf, cosine)), Schlick(bsdf.Color, cosine), bsdf.Metallic);
+}
+
+float GgxD(float NoH, float a2) {
+    const float d = NoH * NoH * (a2 - 1.0) + 1.0;
+    return a2 / (Pi * d * d);
+}
+
+float SmithLambda(float cosine, float a2) {
+    const float c2 = cosine * cosine;
+    return 0.5 * (sqrt(1.0 + a2 * (1.0 - c2) / c2) - 1.0);
+}
+
+void Basis(vec3 n, out vec3 t, out vec3 b) {
+    const float sgn = n.z >= 0.0 ? 1.0 : -1.0;
+    const float a = -1.0 / (sgn + n.z);
+    const float c = n.x * n.y * a;
+
+    t = vec3(1.0 + sgn * n.x * n.x * a, sgn * c, -sgn * n.x);
+    b = vec3(c, sgn + n.y * n.y * a, -n.y);
+}
+
+Bsdf MakeBsdf(HitInfo hit, vec3 V) {
+    const Material material = hit.Mat;
+
+    Bsdf bsdf;
+    bsdf.Normal = hit.Normal;
+    bsdf.Geo = hit.Geo;
+    Basis(bsdf.Normal, bsdf.Tangent, bsdf.Bitangent);
+
+    const float roughness = clamp(material.Roughness, 0.0, 1.0);
+
+    bsdf.Color = material.Color;
+    bsdf.Metallic = clamp(material.Metallic, 0.0, 1.0);
+    bsdf.Alpha = max(roughness * roughness, MinAlpha);
+    bsdf.Ior = max(material.Ior, 1.0);
+
+    const float f0 = (bsdf.Ior - 1.0) / (bsdf.Ior + 1.0);
+    bsdf.F0 = f0 * f0;
+
+    const float transmission = clamp(material.Transmission, 0.0, 1.0);
+
+    bsdf.Inside = !hit.Front && transmission > 0.0;
+    bsdf.Eta = bsdf.Inside ? 1.0 / bsdf.Ior : bsdf.Ior;
+    bsdf.NoV = max(dot(bsdf.Normal, V), 1e-4);
+
+    const float outside = Schlick(vec3(bsdf.F0), bsdf.NoV).x;
+    const float fresnelView = DielectricFresnel(bsdf, bsdf.NoV);
+
+    bsdf.DiffuseWeight = (1.0 - bsdf.Metallic) * (1.0 - transmission) * (1.0 - outside);
+    bsdf.TransmitWeight = (1.0 - bsdf.Metallic) * transmission;
+
+    const float wDiffuse = bsdf.DiffuseWeight > 0.0 ? max(bsdf.DiffuseWeight * Luminance(bsdf.Color), 0.02) : 0.0;
+    const float wReflect = max(Luminance(ReflectFresnel(bsdf, bsdf.NoV)), 0.1);
+    const float wTransmit = bsdf.TransmitWeight > 0.0 ? max(bsdf.TransmitWeight * (1.0 - fresnelView), 0.05) : 0.0;
+    const float sum = wDiffuse + wReflect + wTransmit;
+
+    bsdf.PDiffuse = wDiffuse / sum;
+    bsdf.PReflect = wReflect / sum;
+    bsdf.PTransmit = wTransmit / sum;
+
+    return bsdf;
+}
+
+vec3 Evaluate(Bsdf bsdf, vec3 V, vec3 L, out float pdf) {
+    pdf = 0.0;
+
+    const float NoL = dot(bsdf.Normal, L);
+    const float GoL = dot(bsdf.Geo, L);
+    const float NoV = bsdf.NoV;
+    const float a2 = bsdf.Alpha * bsdf.Alpha;
+
+    if (NoL > 0.0 && GoL > 0.0) {
+        vec3 value = vec3(0.0);
+
+        if (bsdf.PDiffuse > 0.0) {
+            value += bsdf.Color * (bsdf.DiffuseWeight * NoL / Pi);
+            pdf += bsdf.PDiffuse * NoL / Pi;
+        }
+
+        const vec3 H = normalize(V + L);
+        const float NoH = clamp(dot(bsdf.Normal, H), 0.0, 1.0);
+        const float VoH = max(dot(V, H), 0.0);
+
+        const float D = GgxD(NoH, a2);
+        const float lambdaV = SmithLambda(NoV, a2);
+        const float G1 = 1.0 / (1.0 + lambdaV);
+        const float G2 = 1.0 / (1.0 + lambdaV + SmithLambda(max(NoL, 1e-4), a2));
+
+        value += D * G2 * ReflectFresnel(bsdf, VoH) / (4.0 * NoV);
+        pdf += bsdf.PReflect * D * G1 / (4.0 * NoV);
+
+        return value;
+    }
+
+    if (bsdf.PTransmit > 0.0 && NoL < 0.0 && GoL < 0.0) {
+        vec3 H = -normalize(bsdf.Eta * L + V);
+        if (dot(bsdf.Normal, H) < 0.0) H = -H;
+
+        const float VoH = dot(V, H);
+        const float LoH = dot(L, H);
+        if (VoH <= 0.0 || LoH >= 0.0) return vec3(0.0);
+
+        const float denominator = bsdf.Eta * LoH + VoH;
+        const float denominator2 = denominator * denominator;
+        if (denominator2 < 1e-12) return vec3(0.0);
+
+        const float D = GgxD(clamp(dot(bsdf.Normal, H), 0.0, 1.0), a2);
+        const float lambdaV = SmithLambda(NoV, a2);
+        const float G1 = 1.0 / (1.0 + lambdaV);
+        const float G2 = 1.0 / (1.0 + lambdaV + SmithLambda(max(-NoL, 1e-4), a2));
+        const float F = DielectricFresnel(bsdf, VoH);
+
+        pdf += bsdf.PTransmit * G1 * VoH * D / NoV * bsdf.Eta * bsdf.Eta * -LoH / denominator2;
+
+        return bsdf.Color * (bsdf.TransmitWeight * (1.0 - F) * D * G2 * -LoH * VoH / (NoV * denominator2));
+    }
+
+    return vec3(0.0);
+}
+
+vec3 SampleVisibleNormal(vec3 view, float alpha, vec2 u) {
+    const vec3 stretched = normalize(vec3(alpha * view.x, alpha * view.y, view.z));
+
+    const float lengthSquared = stretched.x * stretched.x + stretched.y * stretched.y;
+    const vec3 t1 = lengthSquared > 0.0 ? vec3(-stretched.y, stretched.x, 0.0) * inversesqrt(lengthSquared) : vec3(1.0, 0.0, 0.0);
+    const vec3 t2 = cross(stretched, t1);
+
+    const float r = sqrt(u.x);
+    const float phi = 2.0 * Pi * u.y;
+    const float p1 = r * cos(phi);
+    float p2 = r * sin(phi);
+
+    const float s = 0.5 * (1.0 + stretched.z);
+    p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
+
+    const vec3 n = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * stretched;
+
+    return normalize(vec3(alpha * n.x, alpha * n.y, max(n.z, 0.0)));
+}
+
+bool SampleBsdf(Bsdf bsdf, vec3 V, inout uint seed, out vec3 L, out vec3 weight, out float pdf) {
+    const float pick = RandomFloat(seed);
+    const vec2 u = vec2(RandomFloat(seed), RandomFloat(seed));
+
+    if (pick < bsdf.PDiffuse) {
+        const float r = sqrt(u.x);
+        const float phi = 2.0 * Pi * u.y;
+
+        L = bsdf.Tangent * (r * cos(phi)) + bsdf.Bitangent * (r * sin(phi)) + bsdf.Normal * sqrt(1.0 - u.x);
+    }
+
+    else {
+        const vec3 view = vec3(dot(V, bsdf.Tangent), dot(V, bsdf.Bitangent), bsdf.NoV);
+        const vec3 local = SampleVisibleNormal(view, bsdf.Alpha, u);
+        const vec3 H = bsdf.Tangent * local.x + bsdf.Bitangent * local.y + bsdf.Normal * local.z;
+
+        if (pick < bsdf.PDiffuse + bsdf.PReflect) {
+            L = reflect(-V, H);
+        }
+
+        else {
+            L = refract(-V, H, 1.0 / bsdf.Eta);
+            if (dot(L, L) < 0.5) return false; // total internal reflection
+        }
+    }
+
+    L = normalize(L);
+
+    const vec3 value = Evaluate(bsdf, V, L, pdf);
+    if (pdf <= 0.0) return false;
+
+    weight = value / pdf;
+    return true;
+}
+
+vec3 SampleLight(vec3 origin, Bsdf bsdf, vec3 V, inout uint seed) {
+    const vec3 normal = bsdf.Normal;
     const int count = u_EmitterCount;
     if (count == 0) return vec3(0.0);
 
@@ -499,8 +807,11 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
         lightPdf = TriangleLightPdf(emitter.Normal.xyz, shadow.Direction, distance, chance / emitter.Center.w);
     }
 
-    const float cosine = dot(normal, shadow.Direction);
-    if (cosine <= 0.0 || distance <= Epsilon || lightPdf <= 0.0) return vec3(0.0);
+    float bsdfPdf;
+    const vec3 value = Evaluate(bsdf, V, shadow.Direction, bsdfPdf);
+    if (bsdfPdf <= 0.0 || distance <= Epsilon || lightPdf <= 0.0) return vec3(0.0);
+
+    shadow.Origin += bsdf.Geo * (dot(bsdf.Geo, shadow.Direction) > 0.0 ? Epsilon : -Epsilon);
 
     HitInfo blocker;
     blocker.Hit = false;
@@ -508,60 +819,52 @@ vec3 SampleLight(vec3 origin, vec3 normal, inout uint seed) {
     Traverse(shadow, blocker, true);
     if (blocker.Hit) return vec3(0.0);
 
-    const float bsdfPdf = cosine / Pi;
     const vec3 emitted = material.Color * material.Emission;
 
-    return emitted * (cosine / Pi) * PowerHeuristic(lightPdf, bsdfPdf) / lightPdf;
+    return emitted * value * PowerHeuristic(lightPdf, bsdfPdf) / lightPdf;
 }
 
 vec3 TracePath(Ray ray, HitInfo hit, inout uint seed) {
-    vec3 light = vec3(hit.Mat.Emission);
+    vec3 light = hit.Mat.Color * hit.Mat.Emission;
     vec3 throughput = vec3(1.0);
 
     for (int bounce = 0; bounce < u_Bounces; ++bounce) {
-        const vec3 normal = hit.Normal;
-        const bool diffuse = hit.Mat.Roughness >= 1.0 || RandomFloat(seed) < hit.Mat.Roughness;
-        const vec3 origin = hit.Point + hit.Normal * Epsilon;
+        const vec3 V = -ray.Direction;
+        const vec3 point = hit.Point;
+        const Bsdf bsdf = MakeBsdf(hit, V);
 
-        vec3 direction;
-        float bsdfPdf = 0.0;
+        light += throughput * SampleLight(point, bsdf, V, seed);
 
-        if (diffuse) {
-            light += throughput * SampleLight(origin, hit.Normal, seed);
+        vec3 direction, weight;
+        float bsdfPdf;
+        if (!SampleBsdf(bsdf, V, seed, direction, weight, bsdfPdf)) break;
 
-            const vec3 random = hit.Normal + RandomUnitVector(seed);
-            direction = dot(random, random) > 1e-8 ? normalize(random) : hit.Normal;
-            bsdfPdf = max(dot(hit.Normal, direction), 0.0) / Pi;
-        }
+        throughput *= weight;
 
-        else {
-            direction = reflect(ray.Direction, hit.Normal);
-        }
-
-        ray.Origin = origin;
+        ray.Origin = point + bsdf.Geo * (dot(bsdf.Geo, direction) > 0.0 ? Epsilon : -Epsilon);
         ray.Direction = direction;
+
+        const vec3 normal = bsdf.Normal;
         hit = Intersect(ray);
 
         if (!hit.Hit) {
-            light += throughput * SkyColor(ray.Direction);
+            light += throughput * SkyColor(direction);
             break;
         }
 
-        throughput *= hit.Mat.Color;
-
         if (hit.Mat.Emission > 0.0) {
-            float weight = 1.0;
+            float misWeight = 1.0;
 
-            const float chance = bsdfPdf > 0.0 ? HitPickChance(origin, normal, hit) : 0.0;
+            const float chance = HitPickChance(point, normal, hit);
 
             if (chance > 0.0) {
                 const float lightPdf = hit.IsSphere
-                    ? SphereLightPdf(origin, u_Spheres[hit.Index], chance)
-                    : TriangleLightPdf(hit.Normal, direction, hit.Distance, chance);
-                weight = PowerHeuristic(bsdfPdf, lightPdf);
+                    ? SphereLightPdf(point, u_Spheres[hit.Index], chance)
+                    : TriangleLightPdf(hit.Geo, direction, hit.Distance, chance);
+                misWeight = PowerHeuristic(bsdfPdf, lightPdf);
             }
 
-            light += throughput * hit.Mat.Emission * weight;
+            light += throughput * hit.Mat.Color * hit.Mat.Emission * misWeight;
         }
 
         if (bounce >= 1) {
@@ -589,7 +892,7 @@ void main() {
     const HitInfo primary = Intersect(cameraRay);
 
     vec3 color = primary.Hit
-        ? primary.Mat.Color * TracePath(cameraRay, primary, seed)
+        ? TracePath(cameraRay, primary, seed)
         : SkyColor(cameraRay.Direction);
 
     if (u_Samples > 0) color = mix(u_Accumulation[index].rgb, color, 1.0 / float(u_Samples + 1));

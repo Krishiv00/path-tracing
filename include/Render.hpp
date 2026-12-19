@@ -42,7 +42,15 @@ private:
     gl::SSBO m_LightBuffer{0};
     int m_LightCount = 0;
 
+    GLuint m_TextureArray = 0;
+    std::vector<std::uint32_t> m_Layers;
+
 public:
+    Rasterizer() = default;
+    Rasterizer(const Rasterizer&) = delete;
+    Rasterizer& operator=(const Rasterizer&) = delete;
+    ~Rasterizer() override;
+
     virtual bool LoadScene(const Scene& scene) override;
     virtual void UpdateScene(const Scene& scene) override;
     virtual void UpdateTransforms(const Scene& scene) override;
@@ -52,6 +60,7 @@ public:
 class PathTracer : public Renderer {
 private:
     void resizeBuffers(int width, int height);
+    void uploadTextures(const TextureLibrary& library);
     void present(int width);
 
     gl::SSBO m_TriangleBuffer{0};
@@ -60,6 +69,10 @@ private:
     gl::SSBO m_MaterialBuffer{3};
     gl::SSBO m_EmitterBuffer{5};
     gl::SSBO m_InstanceBuffer{6};
+    gl::SSBO m_ShadingBuffer{7};
+
+    GLuint m_TextureArray = 0;
+    std::vector<std::uint32_t> m_Layers;
 
     struct EmitterRecord {
         std::uint32_t Triangle;
@@ -101,6 +114,11 @@ private:
     int m_Width = 0, m_Height = 0;
 
 public:
+    PathTracer() = default;
+    PathTracer(const PathTracer&) = delete;
+    PathTracer& operator=(const PathTracer&) = delete;
+    ~PathTracer() override;
+
     virtual void SetSky(bool enabled) override {
         m_SkyEnabled = enabled;
         m_ChangeClock.Restart();
