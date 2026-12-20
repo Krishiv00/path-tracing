@@ -30,42 +30,9 @@ std::uint32_t TextureLibrary::Add(const std::filesystem::path& path, bool normal
     return static_cast<std::uint32_t>(Sources.size() - 1);
 }
 
-static std::string Lower(std::string text) {
-    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return text;
-}
-
-static std::filesystem::path FindTexture(const std::filesystem::path& path, const std::filesystem::path& root) {
-    namespace fs = std::filesystem;
-    std::error_code error;
-
-    if (path.empty() || fs::is_regular_file(path, error)) return path;
-
-    const std::string name = Lower(path.filename().string());
-    const std::string stem = Lower(path.stem().string());
-
-    std::vector<std::string> formats{".png", ".jpg", ".jpeg", ".tga", ".bmp"};
-    std::filesystem::path stemMatch;
-
-    int visited = 0;
-    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error), end; !error && it != end && visited < 20000; it.increment(error), ++visited) {
-        if (!it->is_regular_file(error)) continue;
-
-        const std::string candidate = Lower(it->path().filename().string());
-        if (candidate == name) return it->path();
-
-        if (stemMatch.empty() && Lower(it->path().stem().string()) == stem && std::find(formats.begin(), formats.end(), Lower(it->path().extension().string())) != formats.end()) {
-            stemMatch = it->path();
-        }
-    }
-
-    if (stemMatch.empty()) std::fprintf(stderr, "[TEXTURE WARNING] %s not found near the model\n", path.string().c_str());
-    return stemMatch;
-}
-
-static Material ConvertMaterial(const gl::Model::Material* source, TextureLibrary& textures, const std::filesystem::path& root) {
+static Material ConvertMaterial(const gl::Model::Material* source, TextureLibrary& textures) {
     auto addMap = [&](const std::filesystem::path& path, bool normal) {
-        return textures.Add(FindTexture(path, root), normal);
+        return textures.Add(path, normal);
         };
 
     Material material;
@@ -115,7 +82,7 @@ bool LoadModel(const std::filesystem::path& filepath, Model& model, TextureLibra
     model.Triangles.reserve(source.GetTriangleCount());
 
     for (const auto& mesh : source.GetMeshes()) {
-        const Material material = ConvertMaterial(source.GetMaterial(mesh), textures, filepath.has_parent_path() ? filepath.parent_path() : std::filesystem::path("."));
+        const Material material = ConvertMaterial(source.GetMaterial(mesh), textures);
 
         for (std::size_t i = 0; i + 2 < mesh.Indices.size(); i += 3) {
             const auto& a = mesh.Vertices[mesh.Indices[i]];

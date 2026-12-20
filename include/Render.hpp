@@ -42,7 +42,7 @@ private:
     gl::SSBO m_LightBuffer{0};
     int m_LightCount = 0;
 
-    GLuint m_TextureArray = 0;
+    gl::TextureArray m_TextureArray;
     std::vector<std::uint32_t> m_Layers;
 
 public:
@@ -71,7 +71,7 @@ private:
     gl::SSBO m_InstanceBuffer{6};
     gl::SSBO m_ShadingBuffer{7};
 
-    GLuint m_TextureArray = 0;
+    gl::TextureArray m_TextureArray;
     std::vector<std::uint32_t> m_Layers;
 
     struct EmitterRecord {

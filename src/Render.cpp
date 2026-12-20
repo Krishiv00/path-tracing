@@ -9,9 +9,9 @@
 #include "Render.hpp"
 
 constexpr int TextureSize = 1024;
-constexpr GLuint TextureUnit = 7;
+constexpr unsigned int TextureUnit = 7;
 
-static void BuildTextureArray(const TextureLibrary& library, GLuint& array, std::vector<std::uint32_t>& layers);
+static void BuildTextureArray(const TextureLibrary& library, gl::TextureArray& array, std::vector<std::uint32_t>& layers);
 
 #pragma region Rasterization
 
@@ -94,7 +94,6 @@ bool Rasterizer::LoadScene(const Scene& scene) {
 }
 
 Rasterizer::~Rasterizer() {
-    if (m_TextureArray) glDeleteTextures(1, &m_TextureArray);
 }
 
 void Rasterizer::UpdateScene(const Scene& scene) {
@@ -227,7 +226,7 @@ void Rasterizer::Render(const gl::Camera3D camera) {
     }
 
     m_LightBuffer.Bind();
-    glBindTextureUnit(TextureUnit, m_TextureArray);
+    m_TextureArray.Bind();
 
     // opaque surfaces first, then see-through ones blended on top
     for (int pass = 0; pass < 2; ++pass) {
@@ -405,109 +404,46 @@ public:
     }
 };
 
-static bool ReadLayer(const TextureSource& source, std::vector<std::uint8_t>& layer) {
-    gl::Texture texture;
-    if (!texture.LoadFromFile(source.Path)) return false;
+static bool LooksLikeNormalMap(const gl::Image& image) {
+    double red = 0.0, blue = 0.0;
+    const std::size_t count = static_cast<std::size_t>(image.GetWidth()) * image.GetHeight();
 
-    const GLuint id = texture.GetId();
-
-    GLint width = 0, height = 0, format = 0;
-    glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_WIDTH, &width);
-    glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_HEIGHT, &height);
-    glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-    if (width <= 0 || height <= 0) return false;
-
-    GLint level = 0;
-    while ((std::max(width, height) >> (level + 1)) >= TextureSize) ++level;
-
-    GLint levelWidth = 0, levelHeight = 0;
-    glGetTextureLevelParameteriv(id, level, GL_TEXTURE_WIDTH, &levelWidth);
-    glGetTextureLevelParameteriv(id, level, GL_TEXTURE_HEIGHT, &levelHeight);
-
-    if (levelWidth <= 0 || levelHeight <= 0) {
-        level = 0;
-        levelWidth = width;
-        levelHeight = height;
+    for (std::size_t i = 0; i < count; ++i) {
+        red += image.GetData()[i * 4];
+        blue += image.GetData()[i * 4 + 2];
     }
 
-    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(levelWidth) * levelHeight * 4);
-    glGetTextureImage(id, level, GL_RGBA, GL_UNSIGNED_BYTE, static_cast<GLsizei>(pixels.size()), pixels.data());
-
-    if (format == GL_R8 || format == GL_RG8) {
-        for (std::size_t i = 0; i < pixels.size(); i += 4) pixels[i + 1] = pixels[i + 2] = pixels[i];
-    }
-
-    if (source.Normal) {
-        double red = 0.0, blue = 0.0;
-
-        for (std::size_t i = 0; i < pixels.size(); i += 4) {
-            red += pixels[i];
-            blue += pixels[i + 2];
-        }
-
-        if ((blue - red) / (static_cast<double>(pixels.size() / 4) * 255.0) < 0.15) return false;
-    }
-
-    auto texel = [&](int x, int y, int c) {
-        x = std::clamp(x, 0, levelWidth - 1);
-        y = std::clamp(y, 0, levelHeight - 1);
-        return static_cast<float>(pixels[(static_cast<std::size_t>(y) * levelWidth + x) * 4 + c]);
-    };
-
-    layer.resize(static_cast<std::size_t>(TextureSize) * TextureSize * 4);
-
-    for (int y = 0; y < TextureSize; ++y) {
-        const float fy = (y + 0.5f) * levelHeight / TextureSize - 0.5f;
-        const int y0 = static_cast<int>(std::floor(fy));
-        const float ty = fy - y0;
-
-        for (int x = 0; x < TextureSize; ++x) {
-            const float fx = (x + 0.5f) * levelWidth / TextureSize - 0.5f;
-            const int x0 = static_cast<int>(std::floor(fx));
-            const float tx = fx - x0;
-
-            for (int c = 0; c < 4; ++c) {
-                const float top = texel(x0, y0, c) * (1.f - tx) + texel(x0 + 1, y0, c) * tx;
-                const float bottom = texel(x0, y0 + 1, c) * (1.f - tx) + texel(x0 + 1, y0 + 1, c) * tx;
-
-                layer[(static_cast<std::size_t>(y) * TextureSize + x) * 4 + c] = static_cast<std::uint8_t>(top * (1.f - ty) + bottom * ty + 0.5f);
-            }
-        }
-    }
-
-    return true;
+    return (blue - red) / (static_cast<double>(count) * 255.0) >= 0.15;
 }
 
-static void BuildTextureArray(const TextureLibrary& library, GLuint& array, std::vector<std::uint32_t>& layerOf) {
-    if (array != 0 && library.Sources.size() == layerOf.size()) return;
+static void BuildTextureArray(const TextureLibrary& library, gl::TextureArray& array, std::vector<std::uint32_t>& layerOf) {
+    if (array.GetId() != 0 && library.Sources.size() == layerOf.size()) return;
 
-    std::vector<std::vector<std::uint8_t>> layers;
+    std::vector<gl::Image> images;
     layerOf.assign(library.Sources.size(), NoTexture);
 
     for (std::size_t i = 0; i < library.Sources.size(); ++i) {
-        std::vector<std::uint8_t> layer;
-        if (!ReadLayer(library.Sources[i], layer)) {
-            std::fprintf(stderr, "[TEXTURE WARNING] could not use %s\n", library.Sources[i].Path.string().c_str());
+        const TextureSource& source = library.Sources[i];
+
+        gl::Image image;
+        if (image.LoadFromFile(source.Path)) {
+            image.Convert(4);
+            if (source.Normal && !LooksLikeNormalMap(image)) image = gl::Image();
+        }
+
+        if (image.Empty()) {
+            std::fprintf(stderr, "[TEXTURE WARNING] could not use %s\n", source.Path.string().c_str());
             continue;
         }
 
-        layerOf[i] = static_cast<std::uint32_t>(layers.size());
-        layers.push_back(std::move(layer));
+        layerOf[i] = static_cast<std::uint32_t>(images.size());
+        images.push_back(std::move(image));
     }
 
-    if (array != 0) glDeleteTextures(1, &array);
+    array = gl::TextureArray(TextureUnit);
+    if (!array.Create(TextureSize, TextureSize, static_cast<unsigned int>(std::max<std::size_t>(images.size(), 1)))) return;
 
-    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &array);
-    glTextureStorage3D(array, 1, GL_RGBA8, TextureSize, TextureSize, static_cast<GLsizei>(std::max<std::size_t>(layers.size(), 1)));
-
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        glTextureSubImage3D(array, 0, 0, 0, static_cast<GLint>(i), TextureSize, TextureSize, 1, GL_RGBA, GL_UNSIGNED_BYTE, layers[i].data());
-    }
-
-    glTextureParameteri(array, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTextureParameteri(array, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTextureParameteri(array, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTextureParameteri(array, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    for (std::size_t i = 0; i < images.size(); ++i) array.SetLayer(static_cast<unsigned int>(i), std::move(images[i]));
 }
 
 void PathTracer::uploadTextures(const TextureLibrary& library) {
@@ -515,7 +451,6 @@ void PathTracer::uploadTextures(const TextureLibrary& library) {
 }
 
 PathTracer::~PathTracer() {
-    if (m_TextureArray != 0) glDeleteTextures(1, &m_TextureArray);
 }
 
 void PathTracer::UpdateScene(const Scene& scene) {
@@ -758,7 +693,7 @@ void PathTracer::Render(const gl::Camera3D camera) {
     m_InstanceBuffer.Bind();
     m_ShadingBuffer.Bind();
 
-    glBindTextureUnit(TextureUnit, m_TextureArray);
+    m_TextureArray.Bind();
     m_TraceShader.SetUniform<int>("u_Textures", static_cast<int>(TextureUnit));
 
     m_TraceShader.SetUniform<gl::Vector3f>("u_Camera.Position", camera.GetPosition());
